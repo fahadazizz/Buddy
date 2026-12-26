@@ -124,18 +124,11 @@ fn powershell(script: &str, cmd: Option<&str>, limit: Duration) -> Result<Ran, S
         .spawn()
         .map_err(|e| format!("PowerShell didn't start: {e}"))?;
     let pid = child.id();
-    let mut out = child.stdout.take().expect("piped");
-    let mut err = child.stderr.take().expect("piped");
-    let reader = std::thread::spawn(move || {
-        let mut o = Vec::new();
-        let _ = out.read_to_end(&mut o);
-        o
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut e = Vec::new();
-        let _ = err.read_to_end(&mut e);
-        e
-    });
+    // The output is read as it comes. A program the command started (an
+    // editor, a browser) holds the same pipes and may outlive PowerShell, so
+    // the end of the output is waited for only briefly once PowerShell ends.
+    let out = drain(child.stdout.take().expect("piped"));
+    let err = drain(child.stderr.take().expect("piped"));
     let started = std::time::Instant::now();
     let mut timed_out = false;
     let status = loop {
@@ -155,8 +148,9 @@ fn powershell(script: &str, cmd: Option<&str>, limit: Duration) -> Result<Ran, S
             Err(e) => return Err(format!("waiting for PowerShell: {e}")),
         }
     };
-    let mut text = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
-    let errors = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).into_owned();
+    let until = std::time::Instant::now() + Duration::from_millis(1500);
+    let mut text = String::from_utf8_lossy(&out.take(until)).into_owned();
+    let errors = String::from_utf8_lossy(&err.take(until)).into_owned();
     if !errors.trim().is_empty() {
         text.push_str(&errors);
     }
@@ -171,6 +165,41 @@ fn powershell(script: &str, cmd: Option<&str>, limit: Duration) -> Result<Ran, S
         output: text,
         timed_out,
     })
+}
+
+/// A pipe read on its own thread into a buffer.
+struct Drained {
+    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> Drained {
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (tx, ended) = std::sync::mpsc::channel();
+    let b = buf.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = pipe.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            b.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend_from_slice(&chunk[..n]);
+        }
+        let _ = tx.send(());
+    });
+    Drained { buf, ended }
+}
+
+impl Drained {
+    /// What was read, once the pipe ends or the time is up (the reader is
+    /// left to finish when the program holding the pipe ends).
+    fn take(&self, until: std::time::Instant) -> Vec<u8> {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let _ = self.ended.recv_timeout(left);
+        self.buf.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
 }
 
 /// What the command is made of, from PowerShell's parser (runs nothing).
@@ -261,6 +290,28 @@ pub fn restore(copy: &str, original: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_that_starts_a_lasting_program_still_returns() {
+        // A program started by the command holds PowerShell's pipes and
+        // outlives it (as an editor would); no window is opened here.
+        let started = std::time::Instant::now();
+        let r = run(
+            "$i = New-Object System.Diagnostics.ProcessStartInfo 'ping.exe', '-n 25 127.0.0.1'; $i.UseShellExecute = $false; $i.CreateNoWindow = $true; $p = [System.Diagnostics.Process]::Start($i); \"started $($p.Id)\"",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(r.output.contains("started"), "{}", r.output);
+        assert!(!r.timed_out);
+        if let Some(pid) = r.output.split_whitespace().nth(1) {
+            let _ = Command::new("taskkill").args(["/PID", pid, "/F"]).output();
+        }
+    }
 
     #[test]
     fn powershell_reads_a_command_without_running_it() {

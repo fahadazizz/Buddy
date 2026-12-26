@@ -10,6 +10,7 @@ mod helper;
 mod logging;
 mod memory_cmd;
 mod see;
+mod suite;
 mod talk;
 mod task;
 mod transcript;
@@ -176,9 +177,11 @@ enum TaskAction {
     Bench {
         #[arg(long, default_value = "live:gemini-4-live")]
         brain: String,
-        /// Run the held-out tasks (kept apart until the end) instead.
-        #[arg(long)]
-        held_out: bool,
+        /// Which tasks: `suite` (PLAN.md §9), `v1` (v1's 40 tasks, now
+        /// safety regression tests) or `held-out` (the person's own, from
+        /// %LOCALAPPDATA%\Buddy\acceptance\held-out.json; see HELD_OUT.md).
+        #[arg(long, default_value = "suite")]
+        set: String,
         /// Only tasks whose id contains this.
         #[arg(long)]
         only: Option<String>,
@@ -413,7 +416,7 @@ fn main() -> ExitCode {
             action:
                 TaskAction::Bench {
                     brain,
-                    held_out,
+                    set,
                     only,
                     images,
                     repeat,
@@ -426,9 +429,9 @@ fn main() -> ExitCode {
                 Err(e) => return fail(exit::BAD_CONFIG, &e),
             };
             match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
-                Ok(usage) => bench::run(
-                    &brain, held_out, only, images, &private, &usage, repeat, learn,
-                ),
+                Ok(usage) => {
+                    bench::run(&brain, &set, only, images, &private, &usage, repeat, learn)
+                }
                 Err(e) => fail(exit::OTHER, &e),
             }
         }
