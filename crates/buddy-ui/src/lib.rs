@@ -9,7 +9,6 @@ mod settings;
 mod theme;
 mod ui;
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -44,62 +43,28 @@ pub struct Step {
     pub ok: Option<bool>,
 }
 
-/// How a task ended.
+/// How a task ended. Whether it went well is Buddy's to say, in words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ending {
-    Done,
-    /// Not done, or not known to be.
-    NotDone,
+    Finished,
     Stopped,
 }
 
-/// The task under way, or the last one.
+/// What the person asked for last, and what came of it.
 #[derive(Debug, Clone)]
 pub struct Task {
     pub goal: String,
     pub started: Instant,
-    pub plan: Vec<String>,
-    /// The part of the plan it is on.
-    pub at: usize,
     pub steps: Vec<Step>,
-    pub thinking: bool,
-    pub checking: bool,
-    /// Something worth saying meanwhile ("waiting for the free limit").
-    pub note: Option<String>,
     /// How it ended, what Buddy says about it, and when.
     pub ended: Option<(Ending, String, Instant)>,
-    /// It changed something that can be put back.
-    pub undo: bool,
 }
 
-/// A question the task waits on.
+/// A question the task waits on: a yes or a no.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
     pub id: u64,
     pub text: String,
-    /// Needs a yes or a no; otherwise words.
-    pub yes_or_no: bool,
-}
-
-/// One thing Buddy remembers, as listed in the settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Memo {
-    pub id: String,
-    pub title: String,
-    pub detail: String,
-}
-
-/// What Buddy remembers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Memories {
-    pub facts: Vec<Memo>,
-    pub skills: Vec<Memo>,
-    pub permissions: Vec<Memo>,
-    pub tasks: Vec<Memo>,
-    /// Finished tasks still to be learned from.
-    pub to_learn: usize,
-    /// Why it can't be shown now, if it can't.
-    pub trouble: Option<String>,
 }
 
 /// Something to tell the person, shown for a few seconds.
@@ -110,14 +75,6 @@ pub struct Notice {
     pub at: Instant,
 }
 
-/// The AI, tried out from the settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Trial {
-    Running,
-    Works(String),
-    Fails(String),
-}
-
 /// Everything the bar shows.
 #[derive(Debug, Clone, Default)]
 pub struct State {
@@ -125,16 +82,13 @@ pub struct State {
     pub voice: Voice,
     pub task: Option<Task>,
     pub question: Option<Question>,
-    pub learning: bool,
     /// The pointer is being shown off from the settings.
     pub trying_mouse: bool,
     pub notice: Option<Notice>,
     /// Services with a stored key.
     pub keys: Vec<String>,
-    /// The models each service offers, once asked for.
-    pub models: BTreeMap<String, Vec<String>>,
-    pub trial: Option<Trial>,
-    pub memories: Option<Memories>,
+    /// The models the key can use, once asked for.
+    pub models: Vec<String>,
     pub starts_with_windows: bool,
     /// How many changes to the settings were refused: the settings show what
     /// is in force again.
@@ -145,35 +99,20 @@ pub struct State {
 /// Something the person did on the bar.
 #[derive(Debug)]
 pub enum Command {
-    /// Do this task.
+    /// What the person typed: something to do, or a word on what it is doing.
     Ask(String),
     /// Stop everything Buddy is doing.
     Stop,
-    /// Put back what the last task changed.
-    Undo,
     /// The answer to question `id`: a yes or a no the person clicked.
     Answer(u64, bool),
-    /// A yes, and no asking again for this very action.
-    Always(u64),
-    /// The answer to question `id`, in words.
-    Say(u64, String),
     /// These settings from now on.
     Save(Box<Config>),
     SetKey(String, Secret),
     RemoveKey(String),
-    /// Fetch the list of models of this service.
-    ListModels(String),
-    /// Try the AI the settings name.
-    TryBrain,
+    /// Fetch the list of models.
+    ListModels,
     /// Move the pointer a little, to see how it moves.
     TryMouse,
-    /// Read what Buddy remembers.
-    LoadMemories,
-    Remember(String),
-    Forget(String),
-    ForgetEverything,
-    /// Learn now from finished tasks.
-    Learn,
     /// Open a page or a folder.
     Open(Place),
     StartWithWindows(bool),

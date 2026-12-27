@@ -44,6 +44,8 @@ struct Matter {
     tries: u32,
     /// The AI has seen the screen since its last try.
     seen: bool,
+    /// It may have been a wrong label: nothing to ask, if the AI says so.
+    doubted: bool,
 }
 
 #[derive(Debug, Default)]
@@ -106,6 +108,16 @@ impl Guard {
         }
     }
 
+    /// Whether something waits for the person's answer.
+    pub fn asking(&self) -> bool {
+        self.asked.is_some()
+    }
+
+    /// The person stopped everything: nothing is asked or allowed any more.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     /// The AI is shown the screen.
     pub fn shown(&mut self) {
         if let Some(m) = &mut self.answered {
@@ -116,6 +128,7 @@ impl Guard {
     /// Err: not now, and what the AI must do first.
     pub fn check(&mut self, name: &str, args: &Value) -> Result<(), String> {
         let Some(effect) = serious(name, args) else {
+            self.asked.take_if(|m| m.doubted);
             return Ok(());
         };
         // A yes to deleting is never a yes to deleting past the Recycle Bin.
@@ -153,16 +166,18 @@ impl Guard {
             m.seen = false;
             return Ok(());
         }
+        let mut plain = args.clone();
+        plain["effect"] = "nothing".into();
+        let doubted = name == "click" && serious(name, &plain).is_none();
         self.asked = Some(Matter {
             effect,
             thing: thing.to_owned(),
             since: Instant::now(),
             tries: TRIES,
             seen: true,
+            doubted,
         });
-        let mut plain = args.clone();
-        plain["effect"] = "nothing".into();
-        if name == "click" && serious(name, &plain).is_none() {
+        if doubted {
             return Err(
                 "held back. Does this click by itself really do that? If it only selects \
                         or opens something, its effect is nothing: do it again saying so. If it \
@@ -211,6 +226,22 @@ mod tests {
         assert!(g.check("click", &icon).is_ok());
         g.shown();
         assert!(g.check("click", &icon).is_err(), "then it asks again");
+    }
+
+    #[test]
+    fn a_wrong_label_and_a_stop_leave_no_question() {
+        let mut g = Guard::default();
+        let wrong = json!({"target": "the file", "effect": "deletes", "thing": "old.html"});
+        assert!(g.check("click", &wrong).is_err());
+        let right = json!({"target": "the file", "effect": "nothing"});
+        assert!(g.check("click", &right).is_ok());
+        assert!(!g.asking(), "it only selects the file");
+        let icon = json!({"target": "delete icon", "effect": "nothing", "thing": "old.html"});
+        assert!(g.check("click", &icon).is_err());
+        assert!(g.asking());
+        g.clear();
+        g.person_spoke();
+        assert!(g.check("click", &icon).is_err(), "a stop is not a yes");
     }
 
     #[test]

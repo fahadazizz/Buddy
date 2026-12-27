@@ -1,7 +1,7 @@
 //! The settings behind the gear. Every change is saved at once; text once
 //! the person is done with it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use buddy_core::Config;
 use buddy_core::config::{Connection, LogLevel, MicProcessing, Motion, TalkKey};
@@ -10,136 +10,37 @@ use buddy_win::secret::Secret;
 
 use crate::theme::*;
 use crate::ui::{Kind, Ui, id};
-use crate::{Command, Memo, Place, State, Trial, Voice};
-
-/// An AI service the brain can use.
-struct Service {
-    /// What its models are listed under.
-    list: &'static str,
-    /// Whose key it uses.
-    key: &'static str,
-    name: &'static str,
-    /// What comes before the model in the settings file.
-    prefix: &'static str,
-}
-
-const SERVICES: &[Service] = &[
-    Service {
-        list: "live",
-        key: "gemini",
-        name: "Gemini Live (free)",
-        prefix: "live:",
-    },
-    Service {
-        list: "gemini",
-        key: "gemini",
-        name: "Gemini",
-        prefix: "",
-    },
-    Service {
-        list: "openrouter",
-        key: "openrouter",
-        name: "OpenRouter",
-        prefix: "openrouter:",
-    },
-    Service {
-        list: "openai",
-        key: "openai",
-        name: "OpenAI",
-        prefix: "openai:",
-    },
-    Service {
-        list: "groq",
-        key: "groq",
-        name: "Groq",
-        prefix: "groq:",
-    },
-    Service {
-        list: "nvidia",
-        key: "nvidia",
-        name: "NVIDIA",
-        prefix: "nvidia:",
-    },
-    Service {
-        list: "custom",
-        key: "custom",
-        name: "Your own address",
-        prefix: "custom:",
-    },
-];
-const CUSTOM: usize = 6;
+use crate::{Command, Place, State, Voice};
 
 /// (service, name, what it is for, where to get a key)
 const KEYS: &[(&str, &str, &str, &str)] = &[
     (
         "gemini",
         "Gemini",
-        "The voice, and Buddy's free AI",
+        "Free. The AI that hears, sees and works for you",
         "https://aistudio.google.com/apikey",
     ),
-    (
-        "openrouter",
-        "OpenRouter",
-        "Many models, some free",
-        "https://openrouter.ai/keys",
-    ),
-    (
-        "openai",
-        "OpenAI",
-        "GPT models",
-        "https://platform.openai.com/api-keys",
-    ),
-    (
-        "groq",
-        "Groq",
-        "Fast open models",
-        "https://console.groq.com/keys",
-    ),
-    (
-        "nvidia",
-        "NVIDIA",
-        "Open models",
-        "https://build.nvidia.com",
-    ),
-    (
-        "custom",
-        "Your own address",
-        "Only if your service asks for one",
-        "",
-    ),
+    ("openrouter", "OpenRouter", UNUSED, ""),
+    ("openai", "OpenAI", UNUSED, ""),
+    ("groq", "Groq", UNUSED, ""),
+    ("nvidia", "NVIDIA", UNUSED, ""),
+    ("custom", "Your own address", UNUSED, ""),
 ];
-
-/// The service and the model a brain's name stands for.
-fn split(spec: &str) -> (usize, &str) {
-    SERVICES
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !s.prefix.is_empty())
-        .find_map(|(i, s)| Some((i, spec.strip_prefix(s.prefix)?)))
-        .unwrap_or((1, spec))
-}
-
-fn join(service: usize, model: &str) -> String {
-    format!("{}{}", SERVICES[service].prefix, model.trim())
-}
+const UNUSED: &str = "From an earlier Buddy; not used any more";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
-    Brain,
     Keys,
     Voice,
     Mouse,
-    Memory,
     Safety,
     General,
 }
 
 const PAGES: &[(Page, &str, &str)] = &[
-    (Page::Brain, BULB, "AI"),
-    (Page::Keys, KEY, "API keys"),
+    (Page::Keys, KEY, "API key"),
     (Page::Voice, MIC, "Voice"),
     (Page::Mouse, MOUSE, "Mouse"),
-    (Page::Memory, HISTORY, "Memory"),
     (Page::Safety, SHIELD, "Privacy and safety"),
     (Page::General, INFO, "General"),
 ];
@@ -155,12 +56,9 @@ pub struct Settings {
     refused: u32,
     draft: Config,
     texts: HashMap<&'static str, String>,
-    /// The service picked for deciding and for checking, before a model is.
-    picked: [Option<usize>; 2],
-    asked_for: HashSet<&'static str>,
+    /// The list of models was asked for.
+    asked_for: bool,
     replacing: Option<&'static str>,
-    /// "Forget everything" was clicked once.
-    sure: bool,
 }
 
 /// Where the next thing on a page goes.
@@ -179,15 +77,13 @@ impl At {
 impl Settings {
     pub fn new(c: &Config) -> Self {
         let mut s = Self {
-            page: Page::Brain,
+            page: Page::Voice,
             seen: c.clone(),
             refused: 0,
             draft: c.clone(),
             texts: HashMap::new(),
-            picked: [None; 2],
-            asked_for: HashSet::new(),
+            asked_for: false,
             replacing: None,
-            sure: false,
         };
         s.take(c);
         s
@@ -197,14 +93,9 @@ impl Settings {
     fn take(&mut self, c: &Config) {
         self.seen = c.clone();
         self.draft = c.clone();
-        self.picked = [None; 2];
         for (k, v) in [
-            ("decides", split(&c.brain.decides).1.to_owned()),
-            ("checks", split(&c.brain.checks).1.to_owned()),
-            ("url", c.brain.custom_url.clone()),
             ("voice model", c.voice.model.clone()),
             ("language", c.voice.language.clone()),
-            ("phrases", c.voice.stop_phrases.join(", ")),
             ("stop key", c.hotkeys.stop.to_string()),
         ] {
             self.texts.insert(k, v);
@@ -213,8 +104,7 @@ impl Settings {
 
     pub fn open(&mut self, c: &Config) {
         self.take(c);
-        self.asked_for.clear();
-        self.sure = false;
+        self.asked_for = false;
         self.replacing = None;
     }
 
@@ -255,11 +145,7 @@ impl Settings {
             let key = id(("page", n));
             if ui.click(key, r) && !here {
                 self.page = *page;
-                self.sure = false;
                 ui.k.blur();
-                if *page == Page::Memory || *page == Page::Safety {
-                    send(Command::LoadMemories);
-                }
             }
             let over = ui.over(r);
             let t = ui.ease(
@@ -337,12 +223,10 @@ impl Settings {
             w,
         };
         match self.page {
-            Page::Brain => self.brain(ui, s, &mut at, send),
             Page::Keys => self.keys(ui, s, &mut at, send),
             Page::Voice => self.voice(ui, s, &mut at, send),
             Page::Mouse => self.mouse(ui, &mut at, send),
-            Page::Memory => self.memory(ui, s, &mut at, send),
-            Page::Safety => self.safety(ui, s, &mut at, send),
+            Page::Safety => self.safety(ui, &mut at, send),
             Page::General => self.general(ui, s, &mut at, send),
         }
         ui.scrolled(key, view, at.y + off - view.y + 16.0);
@@ -351,186 +235,18 @@ impl Settings {
 
     // ---- pages
 
-    fn brain(&mut self, ui: &mut Ui<'_>, s: &State, at: &mut At, send: Send<'_>) {
-        note(
-            ui,
-            at,
-            "The AI that looks at the screen and decides each step. The voice always uses Gemini Live.",
-        );
-        self.ai(ui, s, at, 0, send);
-
-        let two = !self.draft.brain.checks.is_empty() || self.picked[1].is_some();
-        if row_switch(
-            ui,
-            at,
-            "Check with a second AI",
-            "Another model judges the results and weighs what could go wrong.",
-            two,
-        ) {
-            if two {
-                self.picked[1] = None;
-                self.texts.insert("checks", String::new());
-                if !self.draft.brain.checks.is_empty() {
-                    self.draft.brain.checks.clear();
-                    self.save(send);
-                }
-            } else {
-                self.picked[1] = Some(2);
-            }
-        }
-        if two {
-            self.ai(ui, s, at, 1, send);
-        }
-
-        let custom = [0, 1].iter().any(|&n| self.service(n) == Some(CUSTOM));
-        if custom {
-            head(ui, at, "Address");
-            let t = self.texts.entry("url").or_default();
-            let e = ui.field(
-                id("url"),
-                Area::new(at.x, at.y, at.w, 34.0),
-                t,
-                "http://localhost:11434/v1",
-                false,
-            );
-            at.y += 40.0;
-            note(
-                ui,
-                at,
-                "Any service with an OpenAI-style API: Ollama or LM Studio on this PC, or one of your own.",
-            );
-            if e.entered || e.left {
-                let t = self.texts["url"].trim().to_owned();
-                if t != self.draft.brain.custom_url {
-                    self.draft.brain.custom_url = t;
-                    self.asked_for.remove("custom");
-                    self.save(send);
-                }
-            }
-        }
-
-        at.y += 6.0;
-        let b = Area::new(at.x, at.y, 96.0, 32.0);
-        let trying = s.trial == Some(Trial::Running);
-        if ui.button(id("try"), b, "Try it", Kind::Main) && !trying {
-            send(Command::TryBrain);
-        }
-        let (text, c) = match &s.trial {
-            None => ("Sends one short question.", FAINT),
-            Some(Trial::Running) => ("Asking…", MUTED),
-            Some(Trial::Works(t)) => (t.as_str(), GREEN),
-            Some(Trial::Fails(t)) => (t.as_str(), AMBER),
-        };
-        let h = ui.paragraph(text, b.right() + 14.0, at.y + 7.0, at.w - 116.0, SMALL, c);
-        at.y += h.max(32.0) + 14.0;
-    }
-
-    /// The service chosen for deciding (0) or checking (1).
-    fn service(&self, n: usize) -> Option<usize> {
-        let spec = [&self.draft.brain.decides, &self.draft.brain.checks][n];
-        self.picked[n].or((!spec.is_empty()).then(|| split(spec).0))
-    }
-
-    /// Choosing a service and its model.
-    fn ai(&mut self, ui: &mut Ui<'_>, s: &State, at: &mut At, n: usize, send: Send<'_>) {
-        let names: Vec<String> = SERVICES.iter().map(|s| s.name.to_owned()).collect();
-        let field = ["decides", "checks"][n];
-        let service = self.service(n);
-        let half = 190.0;
-        if let Some(i) = ui.select(
-            id(("service", n)),
-            Area::new(at.x, at.y, half, 34.0),
-            &names,
-            service,
-            "Service",
-        ) && Some(i) != service
-        {
-            self.picked[n] = Some(i);
-            // Its models have other names.
-            self.texts.insert(
-                field,
-                if i == 0 {
-                    "gemini-4-live".into()
-                } else {
-                    String::new()
-                },
-            );
-            if i == 0 {
-                self.set_ai(n, 0, send);
-            }
-        }
-        let Some(service) = self.service(n) else {
-            at.y += 46.0;
-            return;
-        };
-        let sv = &SERVICES[service];
-        let has_key = s.keys.iter().any(|k| k == sv.key);
-        let reachable = has_key || (service == CUSTOM && !self.draft.brain.custom_url.is_empty());
-        if reachable && !s.models.contains_key(sv.list) && self.asked_for.insert(sv.list) {
-            send(Command::ListModels(sv.list.to_owned()));
-        }
-        let models = s.models.get(sv.list).map_or(&[][..], Vec::as_slice);
-        let hint = if models.is_empty() {
-            "Model name"
-        } else {
-            "Type to search its models"
-        };
-        let e = ui.suggest(
-            id(("model", n, service)),
-            Area::new(at.x + half + 10.0, at.y, at.w - half - 10.0, 34.0),
-            self.texts.entry(field).or_default(),
-            hint,
-            models,
-        );
-        if e.entered || e.left {
-            self.set_ai(n, service, send);
-        }
-        at.y += 40.0;
-        if !has_key && service != CUSTOM {
-            ui.label(
-                &format!("No {} key yet.", key_name(sv.key)),
-                Area::new(at.x, at.y, at.w, 18.0),
-                0.0,
-                SMALL,
-                AMBER,
-            );
-            let w =
-                ui.c.measure(&format!("No {} key yet.", key_name(sv.key)), SMALL, 1000.0)
-                    .0;
-            if ui.link(id(("add key", n)), at.x + w + 8.0, at.y, "Add it") {
-                self.page = Page::Keys;
-            }
-            at.y += 24.0;
-        }
-        at.y += 10.0;
-    }
-
-    fn set_ai(&mut self, n: usize, service: usize, send: Send<'_>) {
-        let field = ["decides", "checks"][n];
-        let model = self.texts.get(field).cloned().unwrap_or_default();
-        if model.trim().is_empty() {
-            return;
-        }
-        let spec = join(service, &model);
-        let to = if n == 0 {
-            &mut self.draft.brain.decides
-        } else {
-            &mut self.draft.brain.checks
-        };
-        if *to != spec {
-            *to = spec;
-            self.save(send);
-        }
-    }
-
     fn keys(&mut self, ui: &mut Ui<'_>, s: &State, at: &mut At, send: Send<'_>) {
         note(
             ui,
             at,
-            "Keys are kept in Windows' own Credential Manager, never in a file, and go only to their service.",
+            "Kept in Windows' own Credential Manager, never in a file, and sent only to its service.",
         );
         for &(service, name, what, page) in KEYS {
             let stored = s.keys.iter().any(|k| k == service);
+            let used = !page.is_empty();
+            if !stored && !used {
+                continue;
+            }
             let open = !stored || self.replacing == Some(service);
             let h = if open { 100.0 } else { 58.0 };
             let c = Area::new(at.x, at.y, at.w, h);
@@ -557,7 +273,7 @@ impl Settings {
                 }
                 let b = Area::new(b.x - 84.0, b.y, 76.0, 30.0);
                 let text = if open { "Cancel" } else { "Replace" };
-                if ui.button(id(("replace", service)), b, text, Kind::Quiet) {
+                if used && ui.button(id(("replace", service)), b, text, Kind::Quiet) {
                     self.replacing = if open { None } else { Some(service) };
                     self.texts.remove(service);
                 }
@@ -569,7 +285,7 @@ impl Settings {
                     SMALL,
                     GREEN,
                 );
-            } else if !page.is_empty() {
+            } else {
                 let w = ui.c.measure("Get a key", SMALL, 1000.0).0;
                 right -= w;
                 if ui.link(id(("get", service)), right, c.y + 12.0, "Get a key") {
@@ -594,7 +310,7 @@ impl Settings {
                         Secret::new(key.trim().to_owned()),
                     ));
                     self.replacing = None;
-                    self.asked_for.clear();
+                    self.asked_for = false;
                     ui.k.focus = None;
                 }
             }
@@ -604,9 +320,9 @@ impl Settings {
 
     fn voice(&mut self, ui: &mut Ui<'_>, s: &State, at: &mut At, send: Send<'_>) {
         let (text, c) = match &s.voice {
-            Voice::NoKey => ("Needs a free Gemini key (see API keys).".to_owned(), AMBER),
+            Voice::NoKey => ("Needs a free Gemini key (see API key).".to_owned(), AMBER),
             Voice::Failed(why) => (format!("Not running: {why}"), AMBER),
-            Voice::Off => ("Off".into(), FAINT),
+            Voice::Off => ("Off. You can still type to Buddy.".into(), FAINT),
             Voice::Reconnecting => ("Reconnecting to Gemini…".into(), AMBER),
             _ => ("Ready".into(), GREEN),
         };
@@ -686,25 +402,8 @@ impl Settings {
         if row_switch(
             ui,
             at,
-            "Spoken stop",
-            "Stops at once when you say one of the words below, heard on this PC.",
-            v.stop_word,
-        ) {
-            v.stop_word ^= true;
-            changed = true;
-        }
-        if v.stop_word {
-            let e = self.line(ui, at, "phrases", "stop, buddy stop");
-            if e {
-                self.draft.voice.stop_phrases = list(&self.texts["phrases"]);
-                changed = true;
-            }
-        }
-        if row_switch(
-            ui,
-            at,
             "Keep transcripts",
-            "What you and Buddy said, in a file on this PC.",
+            "What you and Buddy said and did, in a file on this PC.",
             self.draft.voice.transcripts,
         ) {
             self.draft.voice.transcripts ^= true;
@@ -722,19 +421,19 @@ impl Settings {
             self.draft.voice.language = self.texts["language"].trim().to_owned();
             changed = true;
         }
-        let a = row(ui, at, "Voice model", "A Gemini Live model.", 220.0);
+        let a = row(ui, at, "AI model", "A Gemini Live model.", 220.0);
         if s.keys.iter().any(|k| k == "gemini")
-            && !s.models.contains_key("live")
-            && self.asked_for.insert("live")
+            && s.models.is_empty()
+            && !std::mem::replace(&mut self.asked_for, true)
         {
-            send(Command::ListModels("live".into()));
+            send(Command::ListModels);
         }
         let e = ui.suggest(
             id("voice model"),
             a,
             self.texts.entry("voice model").or_default(),
             "gemini-4-live",
-            s.models.get("live").map_or(&[][..], Vec::as_slice),
+            &s.models,
         );
         if (e.entered || e.left)
             && !self.texts["voice model"].trim().is_empty()
@@ -763,7 +462,7 @@ impl Settings {
                  your own mouse and Buddy waits for you."
             }
             Motion::Instant => {
-                "Buddy presses most things without the pointer, and puts it back when it needs it."
+                "The pointer jumps to what Buddy uses, and goes back to where it was."
             }
         };
         note(ui, at, what);
@@ -786,123 +485,14 @@ impl Settings {
         }
     }
 
-    fn memory(&mut self, ui: &mut Ui<'_>, s: &State, at: &mut At, send: Send<'_>) {
-        let m = &mut self.draft.memory;
-        let mut changed = false;
-        if row_switch(
-            ui,
-            at,
-            "Remember tasks",
-            "Buddy keeps what it did, uses it next time and can undo it. All on this PC.",
-            m.remember,
-        ) {
-            m.remember ^= true;
-            changed = true;
-        }
-        if m.remember {
-            if row_switch(
-                ui,
-                at,
-                "Learn from them",
-                "What worked becomes a skill Buddy follows in later tasks.",
-                m.learn,
-            ) {
-                m.learn ^= true;
-                changed = true;
-            }
-            changed |= row_slider(
-                ui,
-                at,
-                ("Keep finished tasks", "What they taught is kept."),
-                &mut m.keep_days,
-                (1, 365, 1),
-                |n| format!("{n} days"),
-            );
-        }
-        if changed {
-            self.save(send);
-        }
-
-        head(ui, at, "Tell Buddy something about you");
-        let f = Area::new(at.x, at.y, at.w - 84.0, 34.0);
-        let t = self.texts.entry("remember").or_default();
-        let e = ui.field(
-            id("remember"),
-            f,
-            t,
-            "My report is the budget file in Documents",
-            false,
-        );
-        let add = ui.button(
-            id("add fact"),
-            Area::new(f.right() + 8.0, f.y, 76.0, 34.0),
-            "Add",
-            Kind::Quiet,
-        );
-        if (add || e.entered) && !t.trim().is_empty() {
-            send(Command::Remember(std::mem::take(t).trim().to_owned()));
-        }
-        at.y += 48.0;
-
-        let Some(all) = &s.memories else {
-            note(ui, at, "Reading Buddy's memory…");
-            return;
-        };
-        if let Some(t) = &all.trouble {
-            note(ui, at, t);
-            return;
-        }
-        if all.to_learn > 0 {
-            let b = Area::new(at.right() - 100.0, at.y, 100.0, 30.0);
-            ui.label(
-                &format!("{} finished tasks still to learn from.", all.to_learn),
-                Area::new(at.x, at.y, at.w - 110.0, 30.0),
-                0.0,
-                BODY,
-                MUTED,
-            );
-            let text = if s.learning {
-                "Learning…"
-            } else {
-                "Learn now"
-            };
-            if ui.button(id("learn"), b, text, Kind::Quiet) && !s.learning {
-                send(Command::Learn);
-            }
-            at.y += 44.0;
-        }
-        memos(ui, at, "What Buddy knows", &all.facts, "Nothing yet.", send);
-        memos(
-            ui,
-            at,
-            "Skills it learned",
-            &all.skills,
-            "None yet: they come from tasks that worked.",
-            send,
-        );
-        memos(ui, at, "Recent tasks", &all.tasks, "None.", send);
-
-        let b = Area::new(at.x, at.y, 230.0, 32.0);
-        let text = if self.sure {
-            "Yes, erase all of it for good"
-        } else {
-            "Forget everything"
-        };
-        if ui.button(id("forget all"), b, text, Kind::Danger) {
-            if self.sure {
-                send(Command::ForgetEverything);
-            }
-            self.sure ^= true;
-        }
-        at.y += 44.0;
-    }
-
-    fn safety(&mut self, ui: &mut Ui<'_>, s: &State, at: &mut At, send: Send<'_>) {
+    fn safety(&mut self, ui: &mut Ui<'_>, at: &mut At, send: Send<'_>) {
         note(
             ui,
             at,
-            "Buddy asks for your yes before it deletes, sends, pays or changes the system, and \
-             waits while you use the mouse or keyboard.",
+            "Buddy asks for your yes before it deletes, sends, pays, installs or changes an \
+             account, and waits while you use the mouse or keyboard. It can be wrong: watch it \
+             where it matters. When you ask for something, and after each thing it does, a \
+             picture of your screen goes to Google.",
         );
         let a = row(
             ui,
@@ -957,17 +547,6 @@ impl Settings {
             }
         }
         at.y += 48.0;
-
-        if let Some(all) = &s.memories {
-            memos(
-                ui,
-                at,
-                "What Buddy may do without asking",
-                &all.permissions,
-                "Nothing: it asks each time. It offers \"don't ask again\" when it does.",
-                send,
-            );
-        }
     }
 
     fn general(&mut self, ui: &mut Ui<'_>, s: &State, at: &mut At, send: Send<'_>) {
@@ -1052,31 +631,6 @@ impl Settings {
         }
         at.y += 40.0;
     }
-
-    /// A full-width text box; true once its text is to be taken.
-    fn line(&mut self, ui: &mut Ui<'_>, at: &mut At, key: &'static str, hint: &str) -> bool {
-        let e = ui.field(
-            id(key),
-            Area::new(at.x, at.y, at.w, 34.0),
-            self.texts.entry(key).or_default(),
-            hint,
-            false,
-        );
-        at.y += 48.0;
-        e.entered || e.left
-    }
-}
-
-fn key_name(key: &str) -> &'static str {
-    KEYS.iter().find(|k| k.0 == key).map_or("", |k| k.1)
-}
-
-/// "a, b" as a list.
-fn list(t: &str) -> Vec<String> {
-    t.split(',')
-        .map(|p| p.trim().to_lowercase())
-        .filter(|p| !p.is_empty())
-        .collect()
 }
 
 fn note(ui: &mut Ui<'_>, at: &mut At, text: &str) {
@@ -1167,35 +721,4 @@ fn memo_row(ui: &mut Ui<'_>, at: &mut At, key: u64, title: &str, detail: &str) -
         TRASH,
         RED,
     )
-}
-
-fn memos(ui: &mut Ui<'_>, at: &mut At, name: &str, all: &[Memo], none: &str, send: Send<'_>) {
-    head(ui, at, name);
-    if all.is_empty() {
-        note(ui, at, none);
-        return;
-    }
-    for m in all {
-        if memo_row(ui, at, id(("memo", &m.id)), &m.title, &m.detail) {
-            send(Command::Forget(m.id.clone()));
-        }
-    }
-    at.y += 10.0;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_brains_name_is_a_service_and_a_model() {
-        assert_eq!(split("live:gemini-4-live"), (0, "gemini-4-live"));
-        assert_eq!(split("gemini-3.8-flash"), (1, "gemini-3.8-flash"));
-        assert_eq!(split("openrouter:a/b:free"), (2, "a/b:free"));
-        for spec in ["live:x", "y", "openrouter:a/b:free", "custom:llama:8b"] {
-            let (s, m) = split(spec);
-            assert_eq!(join(s, m), spec);
-        }
-        assert_eq!(SERVICES[CUSTOM].list, "custom");
-    }
 }

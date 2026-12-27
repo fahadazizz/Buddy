@@ -195,12 +195,22 @@ mod tests {
     #[test]
     fn the_default_file_takes_every_kind_of_change() {
         let mut c = Config::default();
-        c.voice.stop_phrases = vec!["halt".into()];
+        c.privacy.private = vec!["MyBank.exe".into()];
         c.voice.keep_open_seconds = 30;
-        c.brain.decides = "openrouter:a/b:free".into();
+        c.voice.model = "gemini-live-1".into();
         c.bar.in_recordings = true;
         let out = edited(DEFAULT_TOML, &c).unwrap();
         assert_eq!(out.lines().count(), DEFAULT_TOML.lines().count());
+        assert_eq!(Config::from_toml(&out, Path::new("x")).unwrap(), c);
+    }
+
+    #[test]
+    fn a_file_from_buddy_1_0_still_loads() {
+        let text = "[voice]\nstop_word = true\nstop_phrases = [\"halt\"]\n[brain]\ndecides = \
+                    \"openrouter:a/b:free\"\nchecks = \"\"\n[memory]\nlearn = false\n";
+        let mut c = Config::from_toml(text, Path::new("x")).unwrap();
+        c.voice.enabled = false;
+        let out = edited(text, &c).unwrap();
         assert_eq!(Config::from_toml(&out, Path::new("x")).unwrap(), c);
     }
 

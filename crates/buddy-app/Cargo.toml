@@ -11,25 +11,18 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
-base64 = "0.23.1"
 buddy-core = { version = "1.0.0", path = "../buddy-core" }
-buddy-memory = { version = "1.0.0", path = "../buddy-memory" }
+buddy-mind = { version = "1.0.0", path = "../buddy-mind" }
 buddy-see = { version = "1.0.0", path = "../buddy-see" }
 buddy-ui = { version = "1.0.0", path = "../buddy-ui" }
-buddy-task = { version = "1.0.0", path = "../buddy-task" }
-buddy-voice = { version = "1.0.0", path = "../buddy-voice" }
 buddy-win = { version = "1.0.0", path = "../buddy-win" }
 clap = { version = "4.6.10", features = ["derive"] }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
 notify = "9.0.1"
 serde_json = "1.0.157"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net", "io-util"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
 tracing = "0.1.45"
 tracing-appender = "0.2.6"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
-
-[dev-dependencies]
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
 
 [lints]
 workspace = true

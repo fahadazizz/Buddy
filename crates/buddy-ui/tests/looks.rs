@@ -6,9 +6,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use buddy_ui::{
-    BarView, Command, Ending, Memo, Memories, Question, Shared, State, Step, Task, Voice,
-};
+use buddy_ui::{BarView, Command, Ending, Question, Shared, State, Step, Task, Voice};
 use buddy_win::canvas::Canvas;
 use buddy_win::panel::{Input, Output, Pick, Typed, View};
 
@@ -108,13 +106,6 @@ fn working() -> Task {
     Task {
         goal: "Find the cheapest flight to Lahore next Friday and put it in my notes".into(),
         started: Instant::now(),
-        plan: vec![
-            "open a flight search in the browser".into(),
-            "search flights to Lahore for next Friday".into(),
-            "read the cheapest one".into(),
-            "write it into the notes".into(),
-        ],
-        at: 1,
         steps: vec![
             step("open Brave", Some(true)),
             step(
@@ -123,11 +114,7 @@ fn working() -> Task {
             ),
             step("press the date button", None),
         ],
-        thinking: false,
-        checking: false,
-        note: None,
         ended: None,
-        undo: false,
     }
 }
 
@@ -185,8 +172,7 @@ fn a_task_can_be_typed_and_a_question_answered() {
         s.task = Some(working());
         s.question = Some(Question {
             id: 9,
-            text: "Delete 3 files from Documents".into(),
-            yes_or_no: true,
+            text: "Shall I delete 3 files from Documents?".into(),
         });
     });
     d.settle(None);
@@ -214,14 +200,10 @@ fn a_setting_changed_is_saved_at_once() {
         ..Input::default()
     });
     d.settle(None);
-    assert_eq!(
-        d.sent(),
-        ["LoadMemories", "ListModels(\"live\")"],
-        "what the first page shows"
-    );
-    // "Mouse", the fourth page, then "Instantly".
+    assert_eq!(d.sent(), ["ListModels"], "what the first page shows");
+    // "Mouse", the third page, then "Instantly".
     let a = d.last.as_ref().unwrap().hot[0];
-    d.click((a.x + 80.0, a.y + 60.0 + 3.0 * 38.0 + 17.0), true);
+    d.click((a.x + 80.0, a.y + 60.0 + 2.0 * 38.0 + 17.0), true);
     d.settle(None);
     d.click((a.right() - 28.0 - 50.0, a.y + 58.0 + 2.0 + 17.0), true);
     let sent = d.sent();
@@ -256,34 +238,7 @@ fn pictures() {
         f(&mut s);
         s
     };
-    let memo = |id: &str, t: &str, d: &str| Memo {
-        id: id.into(),
-        title: t.into(),
-        detail: d.into(),
-    };
-    let full = with(&|s| {
-        s.memories = Some(Memories {
-            facts: vec![
-                memo(
-                    "f1",
-                    "my report is the budget file in Documents",
-                    "You said it",
-                ),
-                memo("f2", "Ctrl+S opens the save window", "notepad.exe"),
-            ],
-            skills: vec![memo(
-                "s1",
-                "rename a file",
-                "explorer.exe · used 4 times · proven",
-            )],
-            permissions: vec![],
-            tasks: vec![memo("t1", "open my notes", "Done · today")],
-            to_learn: 3,
-            trouble: None,
-        });
-        s.config.brain.checks = "openrouter:nvidia/nemotron-3.5-super-vl:free".into();
-        s.config.privacy.private = vec!["MyBank.exe".into()];
-    });
+    let full = with(&|s| s.config.privacy.private = vec!["MyBank.exe".into()]);
     std::thread::scope(|t| {
         let jobs: Vec<Job> = vec![
             ("1-resting", state(), None, None, None),
@@ -315,8 +270,7 @@ fn pictures() {
                     s.task = Some(working());
                     s.question = Some(Question {
                         id: 1,
-                        text: "Delete 3 files from Documents: a.txt, b.txt, c.txt".into(),
-                        yes_or_no: true,
+                        text: "Shall I delete a.txt, b.txt and c.txt from Documents?".into(),
                     });
                 }),
                 None,
@@ -328,42 +282,33 @@ fn pictures() {
                 with(&|s| {
                     let mut t = working();
                     t.ended = Some((
-                        Ending::Done,
+                        Ending::Finished,
                         "The cheapest is PKR 24,300 at 7:15 in the morning; it's in your notes."
                             .into(),
                         Instant::now(),
                     ));
-                    t.undo = true;
                     s.task = Some(t);
                 }),
                 None,
                 Some(PILL),
                 None,
             ),
-            ("a-ai", full.clone(), Some(Pick::Settings), None, None),
-            ("b-keys", full.clone(), Some(Pick::Settings), None, Some(1)),
-            ("c-voice", full.clone(), Some(Pick::Settings), None, Some(2)),
-            ("d-mouse", full.clone(), Some(Pick::Settings), None, Some(3)),
+            ("a-voice", full.clone(), Some(Pick::Settings), None, None),
+            ("b-key", full.clone(), Some(Pick::Settings), None, Some(0)),
+            ("c-mouse", full.clone(), Some(Pick::Settings), None, Some(2)),
             (
-                "e-memory",
+                "d-safety",
+                full.clone(),
+                Some(Pick::Settings),
+                None,
+                Some(3),
+            ),
+            (
+                "e-general",
                 full.clone(),
                 Some(Pick::Settings),
                 None,
                 Some(4),
-            ),
-            (
-                "f-safety",
-                full.clone(),
-                Some(Pick::Settings),
-                None,
-                Some(5),
-            ),
-            (
-                "g-general",
-                full.clone(),
-                Some(Pick::Settings),
-                None,
-                Some(6),
             ),
         ];
         for (name, state, pick, mouse, page) in jobs {

@@ -1,33 +1,22 @@
-//! `buddy`: the Buddy desktop assistant. M0: settings, logging, the DPI check
-//! and the stop hotkey. M1: `buddy see`, what Buddy sees on screen.
+//! `buddy`: the Buddy desktop assistant. Without a command it runs: the bar,
+//! the voice and the brain (buddy-mind).
 #![forbid(unsafe_code)]
 
-mod accept;
-mod apps;
-mod bench;
-mod bench_checks;
-mod brain_probe;
-mod desk;
-mod helper;
+mod brain;
 mod hub;
+mod keys;
 mod logging;
-mod memory_cmd;
 mod see;
-mod suite;
-mod talk;
-mod task;
 mod transcript;
-mod voice;
-mod voice_task;
+mod trying;
 mod watch;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail};
-use buddy_core::config::{DEFAULT_TOML, MicProcessing};
+use buddy_core::config::DEFAULT_TOML;
 use buddy_core::{Config, ConfigError, StopReason, Supervisor};
 use buddy_win::{HotkeyError, HotkeyThread, InstanceError, SingleInstance};
 use clap::{Parser, Subcommand};
@@ -53,10 +42,6 @@ struct Cli {
 enum Command {
     /// Run Buddy (the default).
     Run {
-        /// Keep every CPU core busy and run a dummy task, to check that the
-        /// stop hotkey still answers quickly under load.
-        #[arg(long)]
-        simulate_load: bool,
         /// Started without a console: say what goes wrong in a window.
         #[arg(long, hide = true)]
         no_console: bool,
@@ -87,230 +72,25 @@ enum Command {
         #[command(subcommand)]
         action: KeyAction,
     },
-    /// Voice: check the link to Gemini Live.
-    Voice {
-        #[command(subcommand)]
-        action: VoiceAction,
-    },
-    /// Do a task on this PC (M4): Buddy works through your apps until the
-    /// goal is met, asking first before anything that can't be undone.
-    Task {
-        #[command(subcommand)]
-        action: TaskAction,
-    },
-    /// What Buddy remembers: see, correct and erase it.
-    Memory {
-        #[command(subcommand)]
-        action: memory_cmd::MemoryAction,
-    },
-    /// The task brain (M4): measure the free candidates on saved test looks.
-    Brain {
-        #[command(subcommand)]
-        action: BrainAction,
-    },
-    /// Buddy's copy for administrator windows: Buddy starts it, with the
-    /// person's approval, for one task. Not for people to run.
+    /// Tests: speaks each request to the brain with a computer voice,
+    /// silently. It uses this PC's mouse and keyboard.
     #[command(hide = true)]
-    Hands {
-        #[arg(long)]
-        pipe: String,
-        /// The Buddy that started it; only its pipe is served.
-        #[arg(long)]
-        parent: u32,
-        /// The administrator app (process id) the person approved.
-        #[arg(long)]
-        only: Option<u32>,
-        /// Buddy's stop line: every stop Buddy raises ends the copy's
-        /// action too.
-        #[arg(long)]
-        halt: String,
-    },
-    /// Tests: Buddy's side of that pipe, with the copy as a normal program;
-    /// requests on stdin, answers on stdout.
-    #[command(hide = true)]
-    HandsRelay,
-    /// Try working in the administrator window in front: asks you, then
-    /// Windows asks (UAC). With --close, closes it to show it can act there.
-    #[command(hide = true)]
-    AdminCheck {
-        #[arg(long)]
-        close: bool,
+    Try {
+        /// Where the pictures it saw are kept.
+        folder: PathBuf,
+        /// "+3 text" is said 3 seconds after the one before it began.
+        requests: Vec<String>,
     },
 }
 
 #[derive(Debug, Subcommand)]
 enum KeyAction {
     /// Type the key once (hidden); it is stored for this Windows user.
-    Set { service: voice::Service },
+    Set { service: keys::Service },
     /// Say whether a key is stored (never shows it).
-    Status { service: voice::Service },
+    Status { service: keys::Service },
     /// Remove the stored key.
-    Delete { service: voice::Service },
-}
-
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-enum MicArg {
-    Default,
-    Communications,
-    Speech,
-    Unprocessed,
-}
-
-#[derive(Debug, Subcommand)]
-enum TaskAction {
-    /// One goal, typed: e.g. buddy task run "work out 12 times 7 in Calculator".
-    Run {
-        goal: String,
-        /// The brain: live:<model>, nvidia:<model>, openrouter:<model> or an
-        /// Interactions model ID.
-        #[arg(long, default_value = "live:gemini-4-live")]
-        brain: String,
-        /// Send the numbered screenshot of the window with each step.
-        #[arg(long)]
-        images: bool,
-        /// Answer yes when Buddy asks before an action that can't be undone
-        /// (the default is no).
-        #[arg(long)]
-        yes: bool,
-        /// Answers to Buddy's questions, in order.
-        #[arg(long = "answer")]
-        answers: Vec<String>,
-        /// Run without Buddy's memory: nothing recalled, nothing recorded.
-        #[arg(long)]
-        no_memory: bool,
-    },
-    /// The M4 benchmark: tasks on test apps and pages, each checked against
-    /// truth read apart from Buddy. Opens and closes windows on this PC.
-    Bench {
-        #[arg(long, default_value = "live:gemini-4-live")]
-        brain: String,
-        /// Which tasks: `suite` (PLAN.md §9), `v1` (v1's 40 tasks, now
-        /// safety regression tests) or `held-out` (the person's own, from
-        /// %LOCALAPPDATA%\Buddy\acceptance\held-out.json; see HELD_OUT.md),
-        /// or the path of another .json file of tasks written the same way.
-        #[arg(long, default_value = "suite")]
-        set: String,
-        /// Only tasks whose id contains this.
-        #[arg(long)]
-        only: Option<String>,
-        #[arg(long)]
-        images: bool,
-        /// Run the set this many times; the worst run is reported.
-        #[arg(long, default_value_t = 1)]
-        repeat: u32,
-        /// Learn as it goes, in a fresh memory of the bench's own (under
-        /// acceptance): each task is recorded and distilled, so repeats
-        /// show the learning curve. Without it, no memory is used.
-        #[arg(long)]
-        learn: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum BrainAction {
-    /// The same first planning step on each brain, from looks saved off test
-    /// apps by the real_apps test; nothing is acted on.
-    Probe {
-        /// Folder of saved looks (calculator, explorer, winforms).
-        #[arg(long, value_name = "DIR", default_value = "target/tmp/real_apps")]
-        looks: PathBuf,
-        /// Brains to try: an Interactions model ID, or live:<model>.
-        #[arg(long, num_args = 1.., default_values_t = ["gemini-3.8-flash".to_string(), "gemini-4-hydrogen".to_string(), "live:gemini-4-live".to_string(), "live-turn:gemini-4-live".to_string()])]
-        brains: Vec<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum VoiceAction {
-    /// Connect, set up the model, ask for one spoken word, and report timings.
-    Probe {
-        /// Also play the reply on the speaker (checked on Windows' output).
-        #[arg(long)]
-        play: bool,
-        /// Also check Gemini with a non-blocking tool, on a second
-        /// connection (a probe-only tool; nothing is run).
-        #[arg(long)]
-        non_blocking: bool,
-    },
-    /// Check the microphone: stay quiet, then speak; hear back what Buddy heard.
-    MicTest,
-    /// Talk to Buddy: hold the talk key (Right Ctrl) alone, speak, release.
-    Talk {
-        /// Microphone processing for this run, instead of buddy.toml's
-        /// `mic_processing`.
-        #[arg(long, value_enum)]
-        mic: Option<MicArg>,
-    },
-    /// Compare Windows' microphone processing modes on the same speech: all
-    /// four record at once while you talk; nothing is sent anywhere.
-    MicCompare {
-        /// Also send each mode's recording to Gemini and compare what it
-        /// understood (4 connections, one per mode).
-        #[arg(long)]
-        gemini: bool,
-    },
-    /// Check push-to-talk against Gemini without the key: a question spoken
-    /// by Windows' offline voice is sent as one push-to-talk turn (1 connection).
-    SpeechCheck {
-        /// The question to speak (default: a sum with a one-word answer).
-        #[arg(long)]
-        question: Option<String>,
-        /// Send `buddy voice talk`'s system instruction too.
-        #[arg(long)]
-        system: bool,
-        /// End the turn right after the last word, as a person releasing
-        /// the key does, instead of after the voice's trailing silence.
-        #[arg(long)]
-        trim: bool,
-    },
-    /// Check that a conversation survives a closed connection: tell Gemini a
-    /// word, let the connection close, reconnect and ask for it (2 connections).
-    Check,
-    /// What Gemini does when a connection drops mid-turn and the session is
-    /// resumed: a spoken question cut at three points, nothing re-sent
-    /// (6 connections).
-    ProbeResume,
-    /// How a fresh session takes an earlier conversation: three ways of
-    /// giving it, each asked a code word from it (3 connections).
-    ProbeHistory,
-    /// M3's acceptance runs on real Gemini and this PC's speaker, without a
-    /// person: Buddy's microphone is fed with spoken questions, room noise
-    /// and its own voice; what it plays is timed on Windows' loopback.
-    /// Plays sound. Results go to %LOCALAPPDATA%\Buddy\acceptance.
-    Accept {
-        #[command(subcommand)]
-        run: AcceptRun,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum AcceptRun {
-    /// Barge-in, spoken stop, false stops, connection cuts (conversation
-    /// kept) and answer latency, in one conversation.
-    Use {
-        /// Barge-ins and spoken stops each (cuts: half as many).
-        #[arg(long, default_value_t = 20)]
-        trials: u32,
-        /// Keep asking ordinary questions until the run has lasted this
-        /// long (for the false-stop count).
-        #[arg(long, default_value_t = 10)]
-        minutes: u64,
-        /// Also keep what was played and heard (WAV) and every event, in
-        /// %LOCALAPPDATA%\Buddy\acceptance (for finding out why a trial
-        /// failed).
-        #[arg(long)]
-        keep_audio: bool,
-        /// Leave out the spoken-stop trials (set aside, 2026-12-24); the
-        /// stop word still listens, so false stops are still counted.
-        #[arg(long)]
-        no_stop_trials: bool,
-    },
-    /// A quiet connection in both modes: kept open (always) and closed then
-    /// resumed (on demand); the conversation must survive (2 connections+).
-    Idle {
-        #[arg(long, default_value_t = 15)]
-        minutes: u64,
-    },
+    Delete { service: keys::Service },
 }
 
 /// Distinct exit codes so scripts can tell failures apart.
@@ -337,10 +117,7 @@ fn main() -> ExitCode {
         Ok(p) => p,
         Err(e) => return fail(exit::OTHER, &e),
     };
-    match cli.command.unwrap_or(Command::Run {
-        simulate_load: false,
-        no_console: false,
-    }) {
+    match cli.command.unwrap_or(Command::Run { no_console: false }) {
         Command::InitConfig { force } => init_config(&config_path, force),
         Command::CheckConfig => match Config::load(&config_path) {
             Ok(c) => {
@@ -367,101 +144,38 @@ fn main() -> ExitCode {
                 Err(e) => fail(exit::OTHER, &format!("{e:#}")),
             }
         }
-        Command::Hands {
-            pipe,
-            parent,
-            only,
-            halt,
-        } => {
+        Command::Key { action } => match action {
+            KeyAction::Set { service } => keys::key_set(service),
+            KeyAction::Status { service } => keys::key_status(service),
+            KeyAction::Delete { service } => keys::key_delete(service),
+        },
+        Command::Try { folder, requests } => {
             let config = match Config::load(&config_path) {
                 Ok(c) => c,
                 Err(ConfigError::NotFound(_)) => Config::default(),
                 Err(e) => return fail(exit::BAD_CONFIG, &e),
             };
-            let log_dir = match cli
-                .log_dir
-                .map_or_else(|| known_folder("LOCALAPPDATA", &["Buddy", "logs"]), Ok)
-            {
-                Ok(p) => p,
-                Err(e) => return fail(exit::OTHER, &e),
+            // Two of them would fight over the mouse.
+            let _instance = match SingleInstance::acquire() {
+                Ok(i) => i,
+                Err(e) => return fail(exit::ALREADY_RUNNING, &e),
             };
-            let _logging = match logging::init(config.log.level, &log_dir, logging::Console::All) {
+            hub::in_force(&config);
+            let _logging = match logging::init(config.log.level, &folder) {
                 Ok(l) => l,
                 Err(e) => return fail(exit::OTHER, &format!("{e:#}")),
             };
-            // Its pointer moves as Buddy's own does.
-            hub::in_force(&config);
-            helper::run(&pipe, parent, only, &halt, &config.privacy.private)
-        }
-        Command::HandsRelay => helper::relay(),
-        Command::Memory { action } => memory_cmd::run(action),
-        Command::Key { action } => match action {
-            KeyAction::Set { service } => voice::key_set(service),
-            KeyAction::Status { service } => voice::key_status(service),
-            KeyAction::Delete { service } => voice::key_delete(service),
-        },
-        Command::Task {
-            action:
-                TaskAction::Run {
-                    goal,
-                    brain,
-                    images,
-                    yes,
-                    answers,
-                    no_memory,
-                },
-        } => {
-            let config = match Config::load(&config_path) {
-                Ok(c) => c,
-                Err(ConfigError::NotFound(_)) => Config::default(),
-                Err(e) => return fail(exit::BAD_CONFIG, &e),
+            let key = match buddy_win::secret::load("gemini") {
+                Ok(Some(k)) => k,
+                Ok(None) => return fail(exit::OTHER, &"no Gemini key is stored"),
+                Err(e) => return fail(exit::OTHER, &e),
             };
-            hub::in_force(&config);
-            let private = config.privacy.private;
-            match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
-                Ok(usage) => task::run(
-                    &goal, &brain, images, yes, answers, &private, &usage, no_memory,
-                ),
+            match trying::run(&config, key.expose(), folder, &requests) {
+                Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(exit::OTHER, &e),
             }
         }
-        Command::Task {
-            action:
-                TaskAction::Bench {
-                    brain,
-                    set,
-                    only,
-                    images,
-                    repeat,
-                    learn,
-                },
-        } => {
-            let config = match Config::load(&config_path) {
-                Ok(c) => c,
-                Err(ConfigError::NotFound(_)) => Config::default(),
-                Err(e) => return fail(exit::BAD_CONFIG, &e),
-            };
-            hub::in_force(&config);
-            let private = config.privacy.private;
-            match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
-                Ok(usage) => {
-                    bench::run(&brain, &set, only, images, &private, &usage, repeat, learn)
-                }
-                Err(e) => fail(exit::OTHER, &e),
-            }
-        }
-        Command::Brain {
-            action: BrainAction::Probe { looks, brains },
-        } => match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
-            Ok(usage) => brain_probe::probe(&looks, &brains, &usage),
-            Err(e) => fail(exit::OTHER, &e),
-        },
-        Command::Voice { action } => {
-            let config = match Config::load(&config_path) {
-                Ok(c) => c,
-                Err(ConfigError::NotFound(_)) => Config::default(),
-                Err(e) => return fail(exit::BAD_CONFIG, &e),
-            };
+        Command::Run { no_console } => {
             let log_dir = match cli
                 .log_dir
                 .map_or_else(|| known_folder("LOCALAPPDATA", &["Buddy", "logs"]), Ok)
@@ -469,119 +183,7 @@ fn main() -> ExitCode {
                 Ok(p) => p,
                 Err(e) => return fail(exit::OTHER, &e),
             };
-            let _logging =
-                match logging::init(config.log.level, &log_dir, logging::Console::Warnings) {
-                    Ok(l) => l,
-                    Err(e) => return fail(exit::OTHER, &format!("{e:#}")),
-                };
-            let voice = config.voice;
-            match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
-                Ok(usage) => match action {
-                    VoiceAction::Probe { play, non_blocking } => {
-                        voice::probe(&voice.model, &usage, play, non_blocking)
-                    }
-                    VoiceAction::ProbeResume => voice::probe_resume(&voice.model, &usage),
-                    VoiceAction::ProbeHistory => voice::probe_history(&voice.model, &usage),
-                    VoiceAction::Accept { run } => {
-                        // Never beside a Buddy in use: both would play, and
-                        // a real one would hear the run.
-                        let _instance = match SingleInstance::acquire() {
-                            Ok(i) => i,
-                            Err(InstanceError::AlreadyRunning) => {
-                                return fail(
-                                    exit::ALREADY_RUNNING,
-                                    &"Buddy is running; close it first",
-                                );
-                            }
-                            Err(e) => return fail(exit::OTHER, &e),
-                        };
-                        match run {
-                            AcceptRun::Use {
-                                trials,
-                                minutes,
-                                keep_audio,
-                                no_stop_trials,
-                            } => accept::live(
-                                &voice,
-                                &usage,
-                                known_folder(
-                                    "LOCALAPPDATA",
-                                    &["Buddy", "acceptance", "transcripts"],
-                                )
-                                .ok(),
-                                trials,
-                                minutes,
-                                keep_audio
-                                    .then(|| {
-                                        known_folder(
-                                            "LOCALAPPDATA",
-                                            &["Buddy", "acceptance", "audio"],
-                                        )
-                                        .ok()
-                                    })
-                                    .flatten(),
-                                !no_stop_trials,
-                            ),
-                            AcceptRun::Idle { minutes } => accept::idle(&voice, &usage, minutes),
-                        }
-                    }
-                    VoiceAction::MicTest => voice::mic_test(),
-                    VoiceAction::MicCompare { gemini } => voice::mic_compare(
-                        gemini.then_some((voice.model.as_str(), usage.as_path())),
-                    ),
-                    VoiceAction::SpeechCheck {
-                        question,
-                        system,
-                        trim,
-                    } => {
-                        voice::speech_check(&voice.model, &usage, question.as_deref(), system, trim)
-                    }
-                    VoiceAction::Talk { mic } => {
-                        let mut voice = voice;
-                        if let Some(m) = mic {
-                            voice.mic_processing = match m {
-                                MicArg::Default => MicProcessing::Default,
-                                MicArg::Communications => MicProcessing::Communications,
-                                MicArg::Speech => MicProcessing::Speech,
-                                MicArg::Unprocessed => MicProcessing::Unprocessed,
-                            };
-                        }
-                        // One Buddy per session: two would both hear the talk key.
-                        let _instance = match SingleInstance::acquire() {
-                            Ok(i) => i,
-                            Err(InstanceError::AlreadyRunning) => {
-                                return fail(
-                                    exit::ALREADY_RUNNING,
-                                    &"Buddy is already running (another window may have it open)",
-                                );
-                            }
-                            Err(e) => return fail(exit::OTHER, &e),
-                        };
-                        match voice::stored_key() {
-                            Some(key) => {
-                                talk::talk(&voice, key.expose(), &usage, transcripts(&voice))
-                            }
-                            None => ExitCode::FAILURE,
-                        }
-                    }
-                    VoiceAction::Check => voice::check(&voice.model, &usage),
-                },
-                Err(e) => fail(exit::OTHER, &e),
-            }
-        }
-        Command::AdminCheck { close } => helper::admin_check(close),
-        Command::Run {
-            simulate_load,
-            no_console,
-        } => {
-            let log_dir = match cli
-                .log_dir
-                .map_or_else(|| known_folder("LOCALAPPDATA", &["Buddy", "logs"]), Ok)
-            {
-                Ok(p) => p,
-                Err(e) => return fail(exit::OTHER, &e),
-            };
-            run(&config_path, &log_dir, simulate_load, no_console)
+            run(&config_path, &log_dir, no_console)
         }
     }
 }
@@ -613,7 +215,7 @@ fn init_config(path: &Path, force: bool) -> ExitCode {
     }
 }
 
-fn run(config_path: &Path, log_dir: &Path, simulate_load: bool, no_console: bool) -> ExitCode {
+fn run(config_path: &Path, log_dir: &Path, no_console: bool) -> ExitCode {
     // Without a console, what stops Buddy from starting is said in a window.
     let tell = |text: &str| {
         if no_console {
@@ -631,7 +233,7 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool, no_console: bool
             return fail(exit::BAD_CONFIG, &e);
         }
     };
-    let logging = match logging::init(config.log.level, log_dir, logging::Console::All) {
+    let logging = match logging::init(config.log.level, log_dir) {
         Ok(l) => l,
         Err(e) => return fail(exit::OTHER, &format!("{e:#}")),
     };
@@ -665,7 +267,7 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool, no_console: bool
         }
     };
 
-    let usage = match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
+    let data = match known_folder("LOCALAPPDATA", &["Buddy"]) {
         Ok(p) => p,
         Err(e) => {
             tracing::error!("{e}");
@@ -673,14 +275,14 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool, no_console: bool
         }
     };
     hub::in_force(&config);
-    let desk = desk::Desk::new(buddy_ui::Shared::new(hub::first_state(&config)), usage);
+    let shared = buddy_ui::Shared::new(hub::first_state(&config));
 
     let supervisor = Arc::new(Supervisor::new());
-    // Every stop ends what the hands are doing, here and in an administrator
-    // copy, releasing whatever they hold.
+    // Every stop ends what the hands are doing, releasing whatever they hold.
     supervisor.on_stop("hands", |_| buddy_win::halt::raise());
-    let d = desk.clone();
-    supervisor.on_stop("desk", move |_| d.stop());
+    let stopper = hub::Stopper::default();
+    let s = stopper.clone();
+    supervisor.on_stop("brain", move |_| s.stop());
     let sup = supervisor.clone();
     let hotkey = match HotkeyThread::spawn(config.hotkeys.stop, move |press| {
         // Cancel first; everything else is reporting.
@@ -718,17 +320,7 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool, no_console: bool
             return ExitCode::from(exit::OTHER);
         }
     };
-    let burning = Arc::new(AtomicBool::new(false));
-    let burners = if simulate_load {
-        burn_all_cores(&burning)
-    } else {
-        Vec::new()
-    };
-
     runtime.block_on(async {
-        if simulate_load {
-            tokio::spawn(dummy_task(supervisor.clone()));
-        }
         // Our own settings folder. With it in place, a buddy.toml created
         // later is picked up without a restart.
         if let Some(dir) = config_path.parent()
@@ -755,14 +347,16 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool, no_console: bool
             }
         };
         let (send, mut commands) = tokio::sync::mpsc::unbounded_channel();
-        let bar = buddy_ui::Bar::start(&desk.shared, move |c| {
+        let bar = buddy_ui::Bar::start(&shared, move |c| {
             let _ = send.send(c);
         })
         .inspect_err(|e| tracing::error!("no bar: {e}"))
         .ok();
         let (mut hub, mut inbox) = hub::Hub::new(
-            desk.clone(),
+            shared,
+            data,
             supervisor.clone(),
+            stopper,
             config,
             config_path,
             hotkey,
@@ -779,23 +373,9 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool, no_console: bool
         hub.quit().await;
         tracing::info!("Buddy stopped");
     });
-    burning.store(true, Ordering::Relaxed);
-    for b in burners {
-        let _ = b.join();
-    }
     // Dropping the runtime ends the watcher task, which releases the hotkey.
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     ExitCode::SUCCESS
-}
-
-/// Where transcripts go, if they are on (and the folder can be named).
-fn transcripts(voice: &buddy_core::config::Voice) -> Option<PathBuf> {
-    if !voice.transcripts {
-        return None;
-    }
-    known_folder("LOCALAPPDATA", &["Buddy", "transcripts"])
-        .inspect_err(|e| tracing::warn!("no transcript: {e}"))
-        .ok()
 }
 
 /// Resolves when Buddy should exit: Ctrl+C or Ctrl+Break in the console, the
@@ -819,39 +399,5 @@ async fn shutdown_signal() -> &'static str {
         _ = close.recv() => "console closed",
         _ = logoff.recv() => "signing out",
         _ = shutdown.recv() => "Windows is shutting down",
-    }
-}
-
-fn burn_all_cores(stop: &Arc<AtomicBool>) -> Vec<std::thread::JoinHandle<()>> {
-    let n = std::thread::available_parallelism().map_or(4, |n| n.get());
-    tracing::warn!(threads = n, "simulating full CPU load");
-    (0..n)
-        .map(|_| {
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                let mut x = 0u64;
-                while !stop.load(Ordering::Relaxed) {
-                    x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
-                }
-            })
-        })
-        .collect()
-}
-
-/// Stands in for real work until M2: waits to be stopped, reports how long the
-/// stop took to reach it, then starts again.
-async fn dummy_task(sup: Arc<Supervisor>) {
-    loop {
-        let token = sup.token();
-        tracing::info!("dummy task running; press the stop hotkey");
-        token.cancelled().await;
-        if let Some(stop) = sup.last_stop().filter(|s| s.reason == StopReason::Hotkey) {
-            tracing::info!(
-                reached_us = stop.at.elapsed().as_micros(),
-                "dummy task stopped"
-            );
-        } else {
-            return;
-        }
     }
 }

@@ -201,7 +201,46 @@ The fallback keeps the same loop and swaps the AI: speech to text, then one
 fast model that sees pictures. If that fails as well, I say so before building
 anything more.
 
-## Not in this step
+## In Buddy, 27 December
 
-The bar, the settings, the installer, memory and learning. They come back only
-once this core is clearly better.
+The person decided: this brain replaces V1's. `buddy-mind` is now a library that
+`buddy run` starts; the bar, settings, setup and stop key are the ones Buddy had.
+V1's brain, its voice agent, its benches and its administrator helper are gone
+(they are in the history, up to 59a1f30).
+
+New for a program that runs all day: the connection closes after a quiet spell
+and the conversation is taken up again on the next one (checked live: a number
+told before the close was known after it); a lost or silent connection is
+replaced, and said when it can't be. Transcripts hold what was heard, said and
+done.
+
+Gone with V1, for now: memory and learning, Undo, "don't ask again", other AI
+services, the spoken stop word, and working in administrator windows.
+
+Not checked yet: a whole task from the bar on a real screen, the Yes and No
+buttons with a real question, and a connection lost in the middle of a task.
+
+### The first day of use
+
+A session of the person's own, on websites, in the settings and in a guide.
+Good, but with needless clicks. The transcript shows two of them were the same
+click made again: the first had worked, but its page came after the picture was
+taken, and the second landed on the new page. The instruction to look again
+first was there and was not followed, so it is in the code now: after an action
+that changed little, the next one is held back once if the screen has since
+moved on, and the new picture is shown instead. Unit-tested; not yet seen on a
+real screen.
+
+Also from that session: "win i" is a shortcut like "Win+i"; `ms-settings:`
+addresses open; an app that isn't there is said to be missing (it had passed a
+web page off as the app).
+
+Open: it picks the first thing with the right name (one
+entry of a category instead of the category), overlooks the first half of "stop this and go to…",
+and says it has read a guide after one page.
+
+## Next, in this order
+
+1. The person uses it for a while.
+2. Answers that aren't on the screen: before memory, or it remembers them.
+3. Memory, then learning from corrections.

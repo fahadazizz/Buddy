@@ -10,6 +10,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const CONNECT_WITHIN: Duration = Duration::from_secs(15);
 
 /// An action the AI asked for.
@@ -54,6 +55,14 @@ fn b64(b: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
 }
 
+/// `text` without the key: errors can hold the address, and the key is in it.
+fn redact(text: &str, key: &str) -> String {
+    match key {
+        "" => text.to_owned(),
+        k => text.replace(k, "***"),
+    }
+}
+
 /// A picture as a part of a turn.
 pub fn picture(jpeg: &[u8]) -> Value {
     json!({"inlineData": {"mimeType": "image/jpeg", "data": b64(jpeg)}})
@@ -62,13 +71,14 @@ pub fn picture(jpeg: &[u8]) -> Value {
 impl Live {
     pub async fn connect(
         model: &str,
+        language: &str,
         key: &str,
         system: &str,
         tools: &[Value],
         resume: Option<String>,
     ) -> Result<Self, String> {
-        let url = format!("{}?key={key}", buddy_voice::protocol::ENDPOINT);
-        let clean = |e: String| buddy_voice::redact(&e, key);
+        let url = format!("{}?key={key}", ENDPOINT);
+        let clean = |e: String| redact(&e, key);
         let (ws, _) = tokio::time::timeout(CONNECT_WITHIN, tokio_tungstenite::connect_async(url))
             .await
             .map_err(|_| "no connection within 15 s".to_owned())?
@@ -82,15 +92,16 @@ impl Live {
         let resume = live.resume.clone();
         let mut setup = json!({
             "model": format!("models/{model}"),
-            "generationConfig": {"responseModalities": ["AUDIO"]},
+            "generationConfig": {"responseModalities": ["AUDIO"],
+                "speechConfig": {"languageCode": language}},
             "systemInstruction": {"parts": [{"text": system}]},
             // The talk key marks when the person speaks.
             "realtimeInputConfig": {"automaticActivityDetection": {"disabled": true}},
             // Pictures add up: past this the oldest part is dropped.
             "contextWindowCompression": {"triggerTokens": "24000", "slidingWindow": {"targetTokens": "12000"}},
             "sessionResumption": resume.as_ref().map_or(json!({}), |h| json!({"handle": h})),
-            "inputAudioTranscription": {},
-            "outputAudioTranscription": {},
+            "inputAudioTranscription": {"languageCodes": [language]},
+            "outputAudioTranscription": {"languageCodes": [language]},
         });
         if !tools.is_empty() {
             setup["tools"] = json!([{"functionDeclarations": tools}]);
@@ -110,7 +121,7 @@ impl Live {
         self.ws
             .send(Message::text(v.to_string()))
             .await
-            .map_err(|e| buddy_voice::redact(&e.to_string(), &self.key))
+            .map_err(|e| redact(&e.to_string(), &self.key))
     }
 
     /// Ends this connection: only then can another take the conversation up.
@@ -156,9 +167,9 @@ impl Live {
         loop {
             return match self.ws.next().await {
                 None => Err("the connection closed".into()),
-                Some(Err(e)) => Err(buddy_voice::redact(&e.to_string(), &self.key)),
+                Some(Err(e)) => Err(redact(&e.to_string(), &self.key)),
                 Some(Ok(Message::Close(c))) => Err(c.map_or("the connection closed".into(), |c| {
-                    buddy_voice::redact(&format!("closed ({}): {}", c.code, c.reason), &self.key)
+                    redact(&format!("closed ({}): {}", c.code, c.reason), &self.key)
                 })),
                 Some(Ok(Message::Text(t))) => serde_json::from_str(&t).map_err(|e| e.to_string()),
                 Some(Ok(Message::Binary(b))) => {

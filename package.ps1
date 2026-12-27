@@ -8,6 +8,10 @@ $cargo = 'cargo'
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
 }
+# The programs name the source files they were made from; not the folders of
+# the person who built them.
+$home_ = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$home_=cargo" + [char]0x1f + "--remap-path-prefix=$PSScriptRoot=buddy"
 Push-Location $PSScriptRoot
 try {
     & $cargo build --release --locked -p buddy-app
@@ -20,5 +24,6 @@ try {
     Write-Host "Ready: $(Join-Path $PSScriptRoot 'target\BuddySetup.exe') ($size MB)"
 } finally {
     $env:BUDDY_PROGRAMS = $null
+    $env:CARGO_ENCODED_RUSTFLAGS = $null
     Pop-Location
 }

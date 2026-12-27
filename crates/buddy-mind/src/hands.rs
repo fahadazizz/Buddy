@@ -2,6 +2,7 @@
 //! here knows any app: it points, types, opens, and says what changed.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use buddy_core::{Chord, Point, Rect};
@@ -17,6 +18,7 @@ const PICTURE: u32 = 1600;
 const BLOCK: usize = 24;
 
 /// The screen as the AI is shown it.
+#[derive(Debug)]
 pub struct Scene {
     pub jpeg: Vec<u8>,
     pub facts: String,
@@ -26,6 +28,9 @@ pub struct Hands {
     eyes: Eyes,
     /// The last picture, which the AI's places refer to.
     shown: Mutex<Frame>,
+    /// The last action had changed little when that picture was taken: what it
+    /// started may still be on its way.
+    waiting: AtomicBool,
 }
 
 impl std::fmt::Debug for Hands {
@@ -97,8 +102,8 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "open",
-            "Starts an app by its name, or opens a web address, or a file or folder by its full \
-             path. It makes a new window or tab every time: only for something that isn't open yet.",
+            "Starts an app by its name, or opens a web site by its address (which never goes into \
+             a page's own search box), or a file or folder by its full path. It makes a new window or tab every time: only for something that isn't open yet.",
             &["what"],
             json!({"what": text("the app's name, the address or the path")}),
         ),
@@ -154,6 +159,34 @@ fn differing(a: &Frame, b: &Frame) -> Option<(f64, Rect)> {
     })
 }
 
+/// Whether the screen has moved on from the picture an action was chosen from:
+/// a good part of it is different, also around `spot` if it points at one.
+fn moved_on(shown: &Frame, now: &Frame, spot: Option<(f64, f64)>) -> bool {
+    let Some((part, _)) = differing(shown, now) else {
+        return false;
+    };
+    let Some((x, y)) = spot else {
+        return part > 0.25;
+    };
+    part > 0.1 && differing(&around(shown, x, y), &around(now, x, y)).is_some()
+}
+
+/// The piece of a picture around a place of 0 to 1000.
+fn around(f: &Frame, x: f64, y: f64) -> Frame {
+    let on = |v: f64, size: u32| (v / 1000.0 * f64::from(size)) as usize;
+    let (w, h) = (f.width as usize, f.height as usize);
+    let (cx, cy) = (on(x, f.width), on(y, f.height));
+    let (x0, x1) = (cx.saturating_sub(60).min(w), (cx + 60).min(w));
+    let (y0, y1) = (cy.saturating_sub(24).min(h), (cy + 24).min(h));
+    let rows = (y0..y1).flat_map(|r| &f.bgra[(r * w + x0) * 4..(r * w + x1) * 4]);
+    Frame {
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+        bgra: rows.copied().collect(),
+        ..Frame::default()
+    }
+}
+
 /// Everything on the screen big enough to matter, and whether it is an app's
 /// window; if not, it is a menu or a box.
 fn shown_windows() -> Vec<(WindowInfo, bool)> {
@@ -166,6 +199,26 @@ fn shown_windows() -> Vec<(WindowInfo, bool)> {
             (w, app)
         })
         .collect()
+}
+
+/// Keys in a row with spaces between, where "Ctrl + S" and "ctrl s" are one
+/// shortcut: Ctrl by itself does nothing.
+fn one_by_one(keys: &str) -> String {
+    let mut out = String::new();
+    let mut held = true;
+    for k in keys.replace('+', " + ").split_whitespace() {
+        if k == "+" {
+            held = true;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(if held { '+' } else { ' ' });
+        }
+        out += k;
+        let k = k.to_lowercase();
+        held = ["ctrl", "control", "alt", "shift", "win", "super", "meta"].contains(&k.as_str());
+    }
+    out
 }
 
 /// How far apart two names are, in letters to change.
@@ -189,6 +242,7 @@ impl Hands {
         Self {
             eyes: Eyes::with_privacy(private),
             shown: Mutex::new(Frame::default()),
+            waiting: AtomicBool::new(false),
         }
     }
 
@@ -253,6 +307,8 @@ impl Hands {
                 }
             });
             if (calm && (begun || took >= first)) || took >= rest {
+                let part = change.as_ref().map_or(0.0, |(part, _)| *part);
+                self.waiting.store(part < 0.1, Relaxed);
                 let what = match change {
                     None => "Nothing on the screen changed.".to_owned(),
                     Some((part, r)) => format!(
@@ -369,6 +425,8 @@ impl Hands {
                 .filter(|v| (0.0..=1000.0).contains(v))
                 .ok_or(format!("{k} must be a number from 0 to 1000"))
         };
+        // Buddy's own bar lets the click through to what is under it.
+        buddy_win::overlay::step_aside();
         let r = self.shown.lock().unwrap().screen_rect();
         let on = |v: f64, size: i32| ((v / 1000.0 * f64::from(size)) as i32).min(size - 1);
         let p = Point {
@@ -419,6 +477,19 @@ impl Hands {
     /// not done.
     pub async fn act(&self, name: &str, args: &Value, halt: Mark) -> Result<Scene, String> {
         let before = self.eyes.picture().await.map_err(|e| e.to_string())?.0;
+        // A page that shows up late makes the last click look like a miss, and
+        // the next one would land on whatever is there now. Held back once.
+        if self.waiting.swap(false, Relaxed) && name != "look" {
+            let spot = args["x"].as_f64().zip(args["y"].as_f64());
+            if moved_on(&self.shown.lock().unwrap(), &before, spot) {
+                return Err(
+                    "the last action has only now taken effect, after the picture you \
+                            chose this from. Look at the new picture: what you wanted may be \
+                            there already"
+                        .into(),
+                );
+            }
+        }
         let windows = shown_windows();
         let say = |k: &str| args[k].as_str().unwrap_or_default().trim().to_owned();
         let yes = |k: &str| args[k].as_bool() == Some(true);
@@ -524,8 +595,7 @@ impl Hands {
                 "Typed.".into()
             }
             "press" => {
-                // "Ctrl + S" is one shortcut.
-                let keys = say("keys").replace(" + ", "+");
+                let keys = one_by_one(&say("keys"));
                 let chords: Vec<Chord> = keys
                     .split_whitespace()
                     .map(Chord::press)
@@ -596,13 +666,18 @@ impl Hands {
                     format!("https://{what}")
                 });
             }
+            // Windows' own address for a page of its settings.
+            if what.starts_with("ms-settings:") && !what.contains(char::is_whitespace) {
+                return buddy_win::apps::shell_open(&what);
+            }
             // A name heard slightly wrong is close to the right one.
             let mut near: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
             near.sort_by_key(|n| apart(&what, n));
             near.truncate(5);
             Err(format!(
-                "no app is called \"{what}\". Use the name the Start menu shows, as the person would \
-                 say it. The closest names on this PC: {}",
+                "no app on this PC is called \"{what}\". The closest names here: {}. If none of \
+                 them is the one, it isn't installed: tell the person so before you use anything \
+                 else in its place",
                 near.join(", ")
             ))
         };
@@ -648,4 +723,50 @@ async fn point(
         pointer::gesture(w, &[over], &steps, halt)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A grey screen with white boxes, given in places of 0 to 1000.
+    fn screen(boxes: &[Rect]) -> Frame {
+        let (w, h) = (1366usize, 768usize);
+        let mut bgra = vec![90; w * h * 4];
+        for b in boxes {
+            let on = |v: i32, size: usize| v as usize * size / 1000;
+            for y in on(b.y, h)..on(b.y + b.h, h) {
+                bgra[(y * w + on(b.x, w)) * 4..(y * w + on(b.x + b.w, w)) * 4].fill(250);
+            }
+        }
+        Frame {
+            width: w as u32,
+            height: h as u32,
+            bgra,
+            ..Frame::default()
+        }
+    }
+
+    #[test]
+    fn a_page_that_came_late_is_noticed_and_a_small_change_is_not() {
+        let before = screen(&[]);
+        let page = screen(&[Rect::new(200, 100, 700, 800)]);
+        let hint = screen(&[Rect::new(400, 480, 100, 40)]);
+        assert!(moved_on(&before, &page, Some((420.0, 840.0))));
+        assert!(moved_on(&before, &page, None), "no place needed");
+        assert!(!moved_on(&before, &before, Some((420.0, 840.0))));
+        assert!(!moved_on(&before, &hint, Some((450.0, 500.0))), "a hint");
+        // Something else moves, such as a video: the place itself is as it was.
+        assert!(!moved_on(&before, &page, Some((50.0, 300.0))));
+        // At the very edge there is less to compare, and nothing breaks.
+        assert!(!moved_on(&before, &page, Some((1000.0, 1000.0))));
+    }
+
+    #[test]
+    fn shortcuts_are_read_however_they_are_written() {
+        assert_eq!(one_by_one("win i"), "win+i");
+        assert_eq!(one_by_one("Ctrl + Shift + S"), "Ctrl+Shift+S");
+        assert_eq!(one_by_one("Ctrl+A Delete"), "Ctrl+A Delete");
+        assert_eq!(one_by_one("Tab Tab Enter"), "Tab Tab Enter");
+    }
 }

@@ -70,38 +70,82 @@ pub enum In {
     Quit,
 }
 
-/// What happens, for the screen, the speaker and the report.
+/// What happens, for the bar, the speaker and the transcript, in order.
 #[derive(Debug)]
 pub enum Out {
+    /// The person has begun to speak.
+    Listening,
+    /// They have finished; what they said comes as `Heard`, in pieces.
+    Thinking,
+    /// They typed this.
+    Asked(String),
     Voice(Vec<u8>),
+    /// Say nothing more of what was to be said.
     Hush,
     Heard(String),
     Said(String),
-    Doing(String),
-    Did(String),
+    Doing {
+        name: String,
+        args: Value,
+    },
+    Did {
+        ok: bool,
+        result: String,
+    },
     Tokens(u64),
-    /// It has nothing left to do or say.
-    Idle,
-    Problem(String),
+    /// It has nothing left to do or say. `asking`: a step waits for the
+    /// person's yes or no.
+    Idle {
+        asking: bool,
+    },
+    Stopped,
+    Reconnecting,
+    Back,
+    /// The AI can't be reached: what was asked is not done.
+    Lost(String),
+}
+
+/// An action in a few words, for the person.
+pub fn in_words(name: &str, args: &Value) -> String {
+    let say = |k: &str| args[k].as_str().unwrap_or_default().trim().to_owned();
+    match name {
+        "click" => format!("Click {}", say("target")),
+        "type" => format!("Type \"{}\"", say("text")),
+        "press" => format!("Press {}", say("keys")),
+        "scroll" => format!("Scroll {}", say("direction")),
+        "drag" => "Drag".into(),
+        "open" => format!("Open {}", say("what")),
+        "switch" => format!("Switch to {}", say("window")),
+        "look" => "Look at the screen".into(),
+        _ => name.to_owned(),
+    }
 }
 
 /// Actions asked for in one go, and the stop they were asked under.
 struct Batch {
     calls: Vec<Call>,
     mark: Mark,
+    /// Which connection asked for them; another knows nothing of them.
+    link: u32,
 }
 
 struct Worked {
     answers: Vec<Value>,
     screen: Vec<Value>,
     mark: Mark,
+    link: u32,
 }
 
 pub struct Mind {
     pub model: String,
+    /// The locale it speaks and hears, such as en-US.
+    pub language: String,
     pub key: String,
-    pub hands: Arc<Hands>,
-    pub guard: Mutex<Guard>,
+    /// The connection is closed after this long of quiet, and the
+    /// conversation taken up again on the next. None: it stays open.
+    pub keep_open: Option<Duration>,
+    hands: Hands,
+    guard: Mutex<Guard>,
     /// Where to keep each picture the AI was shown, for judging a run.
     pub keep: Option<PathBuf>,
 }
@@ -112,20 +156,56 @@ impl std::fmt::Debug for Mind {
     }
 }
 
+/// The AI answers within seconds; after this long without a word the
+/// connection is taken for dead.
+const SILENCE: Duration = Duration::from_secs(25);
+/// Google keeps a closed conversation for two hours.
+const RESUMABLE: Duration = Duration::from_secs(110 * 60);
+/// Connections lost in a row, with nothing heard in between, before it gives up.
+const LOSSES: u32 = 3;
+
 impl Mind {
+    pub fn new(model: &str, language: &str, key: &str, hands: Hands) -> Self {
+        Self {
+            model: model.into(),
+            language: language.into(),
+            key: key.into(),
+            keep_open: None,
+            hands,
+            guard: Mutex::default(),
+            keep: None,
+        }
+    }
+
     async fn connect(&self, resume: Option<String>) -> Result<Live, String> {
-        Live::connect(&self.model, &self.key, SYSTEM, &tools(), resume).await
+        Live::connect(
+            &self.model,
+            &self.language,
+            &self.key,
+            SYSTEM,
+            &tools(),
+            resume,
+        )
+        .await
     }
 
     /// A new connection after one was lost, taking the conversation up where
     /// it was if that can be done.
     async fn again(&self, resume: Option<String>) -> Result<Live, String> {
         let mut last = String::new();
-        for (wait, how) in [(0, resume.clone()), (2, resume), (5, None), (15, None)] {
+        for (wait, how) in [(0, resume.clone()), (1, resume), (0, None), (5, None)] {
             tokio::time::sleep(Duration::from_secs(wait)).await;
+            let (started, old) = (Instant::now(), how.is_some());
             match self.connect(how).await {
-                Ok(l) => return Ok(l),
-                Err(e) => last = e,
+                Ok(l) => {
+                    let ms = started.elapsed().as_millis();
+                    tracing::info!(ms, same_conversation = old, "connected");
+                    return Ok(l);
+                }
+                Err(e) => {
+                    tracing::warn!("no connection: {e}");
+                    last = e;
+                }
             }
         }
         Err(last)
@@ -167,7 +247,10 @@ impl Mind {
             } else if failed {
                 "Not done: the action before it failed.".into()
             } else {
-                let _ = out.send(Out::Doing(format!("{} {}", c.name, c.args)));
+                let _ = out.send(Out::Doing {
+                    name: c.name.clone(),
+                    args: c.args.clone(),
+                });
                 let allowed = self.guard.lock().unwrap().check(&c.name, &c.args);
                 let done = match allowed {
                     Ok(()) => self.hands.act(&c.name, &c.args, batch.mark).await,
@@ -185,9 +268,10 @@ impl Mind {
                     }
                 }
             };
-            let _ = out.send(Out::Did(
-                result.lines().next().unwrap_or_default().to_owned(),
-            ));
+            let _ = out.send(Out::Did {
+                ok: !result.starts_with("Not done"),
+                result: result.lines().next().unwrap_or_default().to_owned(),
+            });
             answers.push(json!({"id": c.id, "name": c.name, "scheduling": "SILENT",
                 "response": {"result": result}}));
         }
@@ -204,15 +288,16 @@ impl Mind {
             answers,
             screen: screen.unwrap_or_default(),
             mark: batch.mark,
+            link: batch.link,
         }
     }
 
+    /// The conversation, until `Quit`.
     pub async fn run(
         self: Arc<Self>,
         mut input: mpsc::UnboundedReceiver<In>,
         out: mpsc::UnboundedSender<Out>,
-    ) -> Result<(), String> {
-        let mut live = self.connect(None).await?;
+    ) {
         let (todo, mut batches) = mpsc::unbounded_channel::<Batch>();
         let (done, mut answers) = mpsc::unbounded_channel::<Worked>();
         let (me, o) = (self.clone(), out.clone());
@@ -226,106 +311,265 @@ impl Mind {
         let tell = |o: Out| {
             let _ = out.send(o);
         };
-        // Batches under way, answers no longer wanted, and whether the
-        // person stopped it: then nothing is said or done until they speak.
-        let mut working = 0usize;
-        // Something was sent that it hasn't begun to answer.
-        let mut owed = false;
+        let mut line = Line::default();
+        // Batches under way, whether the person is speaking, and whether
+        // something was sent that the AI hasn't begun to answer.
+        let (mut working, mut speaking, mut owed) = (0usize, false, false);
         let mut unwanted: HashSet<String> = HashSet::new();
+        // The person stopped it: nothing is said or done until they speak.
         let mut stopped = false;
+        let mut losses = 0;
+        let mut last = Instant::now();
+        if self.keep_open.is_none() {
+            line.live = self.connect(None).await.ok();
+        }
         loop {
+            let pause = if owed && working == 0 {
+                SILENCE
+            } else {
+                self.keep_open.unwrap_or(Duration::MAX)
+            };
             let sent = tokio::select! {
-                            i = input.recv() => match i {
-                                None | Some(In::Quit) => break,
-                                Some(In::Speak) => {
-                                    halt::raise();
-                                    self.guard.lock().unwrap().person_spoke();
-                                    tell(Out::Hush);
-                                    stopped = false;
-                                    let now = self.now().await;
-                                    match live.turn(now, false).await {
-                                        Ok(()) => live.speech_begins().await,
-                                        e => e,
-                                    }
-                                }
-                                Some(In::Sound(pcm)) => live.hear(&pcm).await,
-                                Some(In::Spoken) => {
-                                    owed = true;
-                                    live.speech_ends().await
-                                }
-                                Some(In::Text(t)) => {
-                                    halt::raise();
-                                    self.guard.lock().unwrap().person_spoke();
-                                    tell(Out::Hush);
-                                    stopped = false;
-                                    let mut parts = self.now().await;
-                                    parts.push(json!({"text": format!("The person types to you: {t}")}));
-                                    owed = true;
-                                    live.turn(parts, true).await
-                                }
-                                Some(In::Stop) => {
-                                    halt::raise();
-                                    tell(Out::Hush);
-                                    stopped = true;
-                                    Ok(())
-                                }
-                            },
-                            Some(Worked { answers: mut a, screen, mark }) = answers.recv() => {
-                                working -= 1;
-                                a.retain(|r| !unwanted.contains(r["id"].as_str().unwrap_or_default()));
-                                let told = if a.is_empty() { Ok(()) } else { live.answer(a).await };
-                                // Once the person has spoken, it is them it answers. And
-                                // while more of its actions wait, showing it the screen
-                                // would make it ask for them again.
-                                if told.is_ok() && !mark.stopped() && working == 0 && !screen.is_empty() {
-                                    owed = true;
-                                    live.turn(screen, true).await
-                                } else {
-                                    told
+                i = input.recv() => {
+                    last = Instant::now();
+                    match i {
+                        None | Some(In::Quit) => break,
+                        Some(In::Speak) => {
+                            halt::raise();
+                            self.guard.lock().unwrap().person_spoke();
+                            tell(Out::Hush);
+                            tell(Out::Listening);
+                            (stopped, speaking, owed, losses) = (false, true, false, 0);
+                            let now = self.now().await;
+                            match line.open(&self).await {
+                                Ok(l) => match l.turn(now, false).await {
+                                    Ok(()) => l.speech_begins().await,
+                                    e => e,
+                                },
+                                Err(e) => {
+                                    losses = LOSSES;
+                                    Err(e)
                                 }
                             }
-                            e = live.next() => {
-                                if matches!(e, Event::Said(_) | Event::Audio(_) | Event::Calls(_)) {
-                                    owed = false;
+                        }
+                        Some(In::Sound(pcm)) => match &mut line.live {
+                            Some(l) if speaking => l.hear(&pcm).await,
+                            _ => Ok(()),
+                        },
+                        Some(In::Spoken) => match &mut line.live {
+                            Some(l) if speaking => {
+                                (speaking, owed) = (false, true);
+                                tell(Out::Thinking);
+                                l.speech_ends().await
+                            }
+                            _ => Ok(()),
+                        },
+                        Some(In::Text(t)) => {
+                            halt::raise();
+                            self.guard.lock().unwrap().person_spoke();
+                            tell(Out::Hush);
+                            tell(Out::Asked(t.clone()));
+                            (stopped, speaking, owed, losses) = (false, false, true, 0);
+                            let mut parts = self.now().await;
+                            parts.push(json!({"text": format!("The person types to you: {t}")}));
+                            match line.open(&self).await {
+                                Ok(l) => l.turn(parts, true).await,
+                                Err(e) => {
+                                    losses = LOSSES;
+                                    Err(e)
                                 }
-                                match e {
-                                    Event::Audio(b) if !stopped => tell(Out::Voice(b)),
-                                    Event::Audio(_) => {}
-                                    Event::Said(t) => tell(Out::Said(t)),
-                                    Event::Heard(t) => tell(Out::Heard(t)),
-                                    Event::Tokens(n) => tell(Out::Tokens(n)),
-                                    Event::Interrupted => tell(Out::Hush),
-                                    Event::Cancelled(ids) => {
-                                        halt::raise();
-                                        unwanted.extend(ids);
-                                    }
-                                    Event::Calls(calls) => {
-                                        let mark = Mark::now();
-                                        if stopped {
-                                            halt::raise();
-                                        }
-                                        working += 1;
-                                        let _ = todo.send(Batch { calls, mark });
-                                    }
-                                    Event::TurnDone if working == 0 && !owed => tell(Out::Idle),
-                                    Event::TurnDone => {}
-                                    Event::Closed(why) => {
-                                        tell(Out::Problem(why));
-                                        live.close().await;
-            live = self.again(live.resume.take()).await?;
-                                    }
-                                }
+                            }
+                        }
+                        Some(In::Stop) => {
+                            halt::raise();
+                            self.guard.lock().unwrap().clear();
+                            tell(Out::Hush);
+                            tell(Out::Stopped);
+                            (stopped, owed) = (true, false);
+                            Ok(())
+                        }
+                    }
+                }
+                Some(w) = answers.recv() => {
+                    last = Instant::now();
+                    working -= 1;
+                    // Once the person has spoken, it is them it answers. And
+                    // while more of its actions wait, showing it the screen
+                    // would make it ask for them again.
+                    let show = !w.mark.stopped() && working == 0 && !w.screen.is_empty();
+                    let mut a = w.answers;
+                    a.retain(|r| !unwanted.contains(r["id"].as_str().unwrap_or_default()));
+                    match &mut line.live {
+                        Some(l) => {
+                            let told = if a.is_empty() || w.link != line.link {
                                 Ok(())
+                            } else {
+                                l.answer(a).await
+                            };
+                            if told.is_ok() && show {
+                                owed = true;
+                                l.turn(w.screen, true).await
+                            } else {
+                                told
                             }
-                        };
-            if let Err(why) = sent {
-                tell(Out::Problem(why));
-                live.close().await;
-                live = self.again(live.resume.take()).await?;
+                        }
+                        None => Ok(()),
+                    }
+                }
+                e = line.next() => {
+                    last = Instant::now();
+                    let mut broke = Ok(());
+                    if matches!(e, Event::Said(_) | Event::Audio(_) | Event::Calls(_)) {
+                        (owed, losses) = (false, 0);
+                    }
+                    match e {
+                        Event::Audio(b) if !stopped => tell(Out::Voice(b)),
+                        Event::Said(t) if !stopped => tell(Out::Said(t)),
+                        Event::Audio(_) | Event::Said(_) => {}
+                        Event::Heard(t) => tell(Out::Heard(t)),
+                        Event::Tokens(n) => tell(Out::Tokens(n)),
+                        Event::Interrupted => tell(Out::Hush),
+                        Event::Cancelled(ids) => {
+                            halt::raise();
+                            unwanted.extend(ids);
+                        }
+                        Event::Calls(calls) => {
+                            let mark = Mark::now();
+                            if stopped {
+                                halt::raise();
+                            }
+                            working += 1;
+                            let link = line.link;
+                            let _ = todo.send(Batch { calls, mark, link });
+                        }
+                        Event::TurnDone if working == 0 && !owed && !stopped && !speaking => {
+                            let asking = self.guard.lock().unwrap().asking();
+                            tell(Out::Idle { asking });
+                        }
+                        Event::TurnDone => {}
+                        Event::Closed(why) => {
+                            tracing::info!("the other side closed: {why}");
+                            line.close().await;
+                            // Not needed now: the next request opens another.
+                            if owed || working > 0 || speaking || self.keep_open.is_none() {
+                                broke = Err(why);
+                            }
+                        }
+                    }
+                    broke
+                }
+                () = until(last, pause) => {
+                    last = Instant::now();
+                    if owed && working == 0 {
+                        Err("no answer came".into())
+                    } else {
+                        if working == 0 && !speaking && line.live.is_some() {
+                            line.close().await;
+                            tracing::info!("closed: quiet for a while");
+                        }
+                        Ok(())
+                    }
+                }
+            };
+            let Err(mut why): Result<(), String> = sent else {
+                continue;
+            };
+            // Lost: take the conversation up on a new connection.
+            line.close().await;
+            losses += 1;
+            let mut back = false;
+            if losses <= LOSSES {
+                tell(Out::Reconnecting);
+                match self.again(line.handle()).await {
+                    Ok(l) => {
+                        line.took(l);
+                        back = true;
+                    }
+                    Err(e) => why = e,
+                }
+            }
+            last = Instant::now();
+            if !back {
+                (owed, speaking) = (false, false);
+                tell(Out::Lost(why));
+                continue;
+            }
+            tell(Out::Back);
+            let Some(l) = &mut line.live else { continue };
+            // What still fails here shows as a closed connection next.
+            if speaking {
+                let _ = l.speech_begins().await;
+            } else if owed {
+                let mut parts = self.now().await;
+                parts.push(
+                    json!({"text": "(Not from the person.) The connection was lost for a \
+                    moment. If you were in the middle of something for them, go on with it. If you \
+                    don't know what they last said, ask them to say it again."}),
+                );
+                let _ = l.turn(parts, true).await;
             }
         }
         worker.abort();
-        Ok(())
+        line.close().await;
+    }
+}
+
+/// The connection, if one is open, and how to take the conversation up again.
+#[derive(Debug, Default)]
+struct Line {
+    live: Option<Live>,
+    /// Counts connections.
+    link: u32,
+    resume: Option<(String, Instant)>,
+}
+
+impl Line {
+    fn handle(&self) -> Option<String> {
+        let fresh = |r: &&(String, Instant)| r.1.elapsed() < RESUMABLE;
+        self.resume.as_ref().filter(fresh).map(|r| r.0.clone())
+    }
+
+    fn took(&mut self, l: Live) {
+        self.live = Some(l);
+        self.link += 1;
+    }
+
+    /// The open connection, or a new one.
+    async fn open(&mut self, m: &Mind) -> Result<&mut Live, String> {
+        if self.live.is_none() {
+            let l = m.again(self.handle()).await?;
+            self.took(l);
+        }
+        self.live.as_mut().ok_or_else(|| "no connection".into())
+    }
+
+    async fn close(&mut self) {
+        if let Some(mut l) = self.live.take() {
+            l.close().await;
+            self.keep(l.resume.take());
+        }
+    }
+
+    fn keep(&mut self, handle: Option<String>) {
+        if let Some(h) = handle {
+            self.resume = Some((h, Instant::now()));
+        }
+    }
+
+    /// The next thing that happens on it; never, while there is none.
+    async fn next(&mut self) -> Event {
+        match &mut self.live {
+            Some(l) => l.next().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// Until `pause` has passed since `last`.
+async fn until(last: Instant, pause: Duration) {
+    match last.checked_add(pause) {
+        Some(t) => tokio::time::sleep_until(t.into()).await,
+        None => std::future::pending().await,
     }
 }
 
