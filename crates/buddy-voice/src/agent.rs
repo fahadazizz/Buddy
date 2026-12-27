@@ -352,6 +352,8 @@ pub struct TurnRecord {
 #[derive(Debug, Clone)]
 pub enum Note {
     Listening(u32),
+    /// The person finished speaking; the answer is on its way.
+    Heard,
     Turn(TurnRecord),
     /// A stop silenced Buddy (`speaking`: it was speaking then).
     Stopped {
@@ -756,6 +758,7 @@ pub async fn run<O: Out + ?Sized>(
                         note(Note::Listening(turns));
                     }
                     Input::Talk(Talk::End { released_at }) => {
+                        note(Note::Heard);
                         // Keep sending what was captured up to the release.
                         ending = Some(released_at);
                         ending_by = Some(tokio::time::Instant::now() + cfg.tail_max + cfg.end_grace);

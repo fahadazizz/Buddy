@@ -34,6 +34,18 @@ impl Actions {
     }
 }
 
+/// Where the person's typing would go in a text: what a person sees as the
+/// blinking cursor and the highlighted words.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, serde::Deserialize)]
+pub struct Caret {
+    /// The selected (highlighted) text; empty when nothing is.
+    pub selected: String,
+    /// The cursor's line, up to the cursor or the selection.
+    pub before: String,
+    /// The rest of the line.
+    pub after: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UiNode {
     pub role: Role,
@@ -60,6 +72,8 @@ pub struct UiNode {
     pub selected: Option<bool>,
     /// Whether a drop-down, tree branch or menu is open.
     pub expanded: Option<bool>,
+    /// The cursor and selection, for the text that has the focus.
+    pub caret: Option<Caret>,
     pub parent: Option<u32>,
     pub depth: u16,
     /// UI Automation calls it a dialog (IsDialog): standard ones, WinUI
@@ -110,6 +124,18 @@ impl From<windows::core::Error> for UiaError {
 
 /// Longest text value kept per control; enough to see what's typed in a field.
 pub(crate) const MAX_VALUE_CHARS: usize = 200;
+/// The same for a text of several lines: a letter, a list, a note.
+const MAX_LINES_CHARS: usize = 1500;
+
+/// A control's value as kept.
+pub(crate) fn clip_value(s: String) -> String {
+    let max = if s.trim().contains(['\n', '\r']) {
+        MAX_LINES_CHARS
+    } else {
+        MAX_VALUE_CHARS
+    };
+    clip(s, max)
+}
 /// Static text nodes carry whole paragraphs in their name, so names are kept
 /// long; whoever shows them to a model shortens them there.
 pub(crate) const MAX_NAME_CHARS: usize = 1000;
@@ -323,7 +349,7 @@ pub(crate) fn node(e: &IUIAutomationElement, parent: Option<u32>, depth: u16) ->
             .then(|| e.GetCachedPropertyValue(UIA_ValueValuePropertyId).ok())
             .flatten()
             .and_then(|v: VARIANT| windows::core::BSTR::try_from(&v).ok())
-            .map(|b| clip(visible_text(text(&b)), MAX_VALUE_CHARS));
+            .map(|b| clip_value(visible_text(text(&b))));
         let read_only = actions.value && flag(UIA_ValueIsReadOnlyPropertyId);
         let checked = actions
             .toggle
@@ -385,6 +411,7 @@ pub(crate) fn node(e: &IUIAutomationElement, parent: Option<u32>, depth: u16) ->
             checked,
             selected,
             expanded,
+            caret: None,
             parent,
             depth,
             dialog: flag(UIA_IsDialogPropertyId),
@@ -442,6 +469,12 @@ fn snapshot(uia: &mut Uia, window: Handle, limit: usize) -> Result<UiTree, UiaEr
         }
     }
     resolve_focus(uia, &mut nodes, &claims_focus);
+    if let Some((i, e)) = claims_focus
+        .iter()
+        .find(|(i, _)| nodes[*i].focused && !nodes[*i].password)
+    {
+        nodes[*i].caret = caret(e);
+    }
     for (i, e) in &drop_downs {
         nodes[*i].value = selected_item(e);
     }
@@ -479,6 +512,55 @@ fn resolve_focus(uia: &Uia, nodes: &mut [UiNode], claims: &[(usize, IUIAutomatio
             // SAFETY: compares two live elements.
             unsafe { uia.automation.CompareElements(f, e) }.is_ok_and(|b| b.as_bool())
         });
+    }
+}
+
+/// The text a range covers, as shown.
+pub(crate) fn range_text(r: &IUIAutomationTextRange, max: usize) -> Option<String> {
+    // SAFETY: a read on a live range.
+    let t = unsafe { r.GetText(max as i32) }.ok()?;
+    Some(visible_text(text(&t)))
+}
+
+/// The cursor and selection of a control whose text UI Automation can read.
+fn caret(e: &IUIAutomationElement) -> Option<Caret> {
+    // SAFETY: live reads on a live element; failures just mean "unknown".
+    unsafe {
+        let p: IUIAutomationTextPattern = e.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+        let chosen = p.GetSelection().ok()?;
+        if chosen.Length().ok()? < 1 {
+            return None;
+        }
+        let at = chosen.GetElement(0).ok()?;
+        let line = at.Clone().ok()?;
+        line.ExpandToEnclosingUnit(TextUnit_Line).ok()?;
+        let before = line.Clone().ok()?;
+        before
+            .MoveEndpointByRange(
+                TextPatternRangeEndpoint_End,
+                &at,
+                TextPatternRangeEndpoint_Start,
+            )
+            .ok()?;
+        let after = line;
+        after
+            .MoveEndpointByRange(
+                TextPatternRangeEndpoint_Start,
+                &at,
+                TextPatternRangeEndpoint_End,
+            )
+            .ok()?;
+        let one_line = |s: String| s.trim_end_matches(['\r', '\n']).to_owned();
+        Some(Caret {
+            selected: range_text(&at, MAX_VALUE_CHARS)?,
+            before: {
+                // Its end counts: what stands right before the cursor.
+                let line = one_line(range_text(&before, 20 * MAX_VALUE_CHARS)?);
+                let skip = line.chars().count().saturating_sub(MAX_VALUE_CHARS);
+                line.chars().skip(skip).collect()
+            },
+            after: one_line(range_text(&after, MAX_VALUE_CHARS)?),
+        })
     }
 }
 

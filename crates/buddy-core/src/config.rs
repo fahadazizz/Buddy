@@ -72,6 +72,42 @@ stop_phrases = ["stop", "buddy stop", "cancel"]
 # used and every stop, as JSON lines, one file a day, in
 # %LOCALAPPDATA%\Buddy\transcripts. It stays on this PC.
 transcripts = true
+
+[brain]
+# Which AI decides what to do in a task. "live:gemini-4-live" uses the same
+# free Gemini Live as the voice. Others: a Gemini model ID, or
+# "openrouter:<model>", "openai:<model>", "groq:<model>", "nvidia:<model>" or
+# "custom:<model>" (needs `custom_url`). Each uses its own stored key.
+decides = "live:gemini-4-live"
+# A second AI that judges the results and weighs the risks. Empty: the same.
+checks = ""
+# Where a "custom" AI answers: any service that speaks the OpenAI chat API,
+# such as Ollama on this PC ("http://localhost:11434/v1").
+custom_url = ""
+
+[mouse]
+# "natural": the pointer travels to where Buddy works, as a hand moves it, and
+# stays there. "instant": it is only borrowed for a moment and put back.
+motion = "natural"
+# How fast it travels, in percent (50 to 300).
+speed = 100
+
+[bar]
+# Buddy's bar at the top of the screen.
+show = true
+# Where it is along the top edge, in percent (8 to 92).
+position = 50
+# Off: screenshots and recordings don't show the bar (and Buddy's own eyes
+# see what is under it).
+in_recordings = false
+
+[memory]
+# Remember tasks, and use what was learned in the next ones. On this PC only.
+remember = true
+# After a task, turn what worked into skills (one more call to the AI).
+learn = true
+# How long a finished task's record is kept, in days (1 to 365).
+keep_days = 30
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -81,6 +117,200 @@ pub struct Config {
     pub log: Log,
     pub privacy: Privacy,
     pub voice: Voice,
+    pub brain: Brain,
+    pub mouse: Mouse,
+    pub bar: Bar,
+    pub memory: Memory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Brain {
+    /// Who decides, as "live:<model>", a model ID or "<service>:<model>".
+    #[serde(deserialize_with = "brain_spec")]
+    pub decides: String,
+    /// Who judges results and weighs risks; empty: the same one.
+    #[serde(deserialize_with = "brain_spec_or_none")]
+    pub checks: String,
+    /// The address of a "custom" service; empty: none.
+    #[serde(deserialize_with = "custom_url")]
+    pub custom_url: String,
+}
+
+impl Default for Brain {
+    fn default() -> Self {
+        Self {
+            decides: "live:gemini-4-live".into(),
+            checks: String::new(),
+            custom_url: String::new(),
+        }
+    }
+}
+
+impl Brain {
+    /// The brain as one name: "<decides>+<checks>", or one alone.
+    pub fn spec(&self) -> String {
+        if self.checks.is_empty() || self.checks == self.decides {
+            self.decides.clone()
+        } else {
+            format!("{}+{}", self.decides, self.checks)
+        }
+    }
+}
+
+fn brain_spec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    use serde::de::Error;
+    let s = brain_spec_or_none(d)?;
+    if s.is_empty() {
+        return Err(D::Error::custom("decides is empty: name an AI model"));
+    }
+    Ok(s)
+}
+
+fn brain_spec_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    use serde::de::Error;
+    let s = String::deserialize(d)?.trim().to_owned();
+    let ok = s.len() <= 160
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._:/~@".contains(c));
+    if ok {
+        Ok(s)
+    } else {
+        Err(D::Error::custom(format!(
+            "{s:?} is not a model name such as \"live:gemini-4-live\" or \"openrouter:<model>\""
+        )))
+    }
+}
+
+/// Whether `url` may be given a key and what is on screen: encrypted, or
+/// on this PC or the person's own network.
+pub fn safe_address(url: &str) -> bool {
+    if let Some(rest) = url.strip_prefix("https://") {
+        return !rest.is_empty() && !rest.starts_with('/');
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    if authority.starts_with("[::1]") {
+        return true;
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    if host == "localhost" {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_private())
+}
+
+fn custom_url<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    use serde::de::Error;
+    let s = String::deserialize(d)?.trim().to_owned();
+    if s.is_empty() || (safe_address(&s) && !s.contains(char::is_whitespace)) {
+        Ok(s)
+    } else {
+        Err(D::Error::custom(format!(
+            "custom_url = {s:?}: use an https:// address, or http:// for this PC or your own network"
+        )))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Mouse {
+    pub motion: Motion,
+    /// Percent, 50 to 300.
+    #[serde(deserialize_with = "mouse_speed")]
+    pub speed: u32,
+}
+
+impl Default for Mouse {
+    fn default() -> Self {
+        Self {
+            motion: Motion::Natural,
+            speed: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Motion {
+    /// Travels to where Buddy works and stays there.
+    Natural,
+    /// Borrowed for a moment and put back.
+    Instant,
+}
+
+fn mouse_speed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    within(d, "speed", 50, 300)
+}
+
+fn bar_position<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    within(d, "position", 8, 92)
+}
+
+fn keep_days<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    within(d, "keep_days", 1, 365)
+}
+
+fn within<'de, D: serde::Deserializer<'de>>(
+    d: D,
+    name: &str,
+    least: u32,
+    most: u32,
+) -> Result<u32, D::Error> {
+    use serde::de::Error;
+    let n = u32::deserialize(d)?;
+    if (least..=most).contains(&n) {
+        Ok(n)
+    } else {
+        Err(D::Error::custom(format!(
+            "{name} = {n}: use {least} to {most}"
+        )))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Bar {
+    pub show: bool,
+    /// Percent of the screen's width, 8 to 92.
+    #[serde(deserialize_with = "bar_position")]
+    pub position: u32,
+    pub in_recordings: bool,
+}
+
+impl Default for Bar {
+    fn default() -> Self {
+        Self {
+            show: true,
+            position: 50,
+            in_recordings: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Memory {
+    pub remember: bool,
+    pub learn: bool,
+    #[serde(deserialize_with = "keep_days")]
+    pub keep_days: u32,
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Self {
+            remember: true,
+            learn: true,
+            keep_days: 30,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,6 +640,22 @@ mod tests {
     }
 
     #[test]
+    fn a_brain_can_be_one_or_two() {
+        let c = parse("[brain]\ndecides = \"openrouter:z-ai/glm-5.3:free\"\n").unwrap();
+        assert_eq!(c.brain.spec(), "openrouter:z-ai/glm-5.3:free");
+        let c = parse("[brain]\nchecks = \"openai:x\"\n").unwrap();
+        assert_eq!(c.brain.spec(), "live:gemini-4-live+openai:x");
+        for ok in [
+            "https://ai.example.com/v1",
+            "http://localhost:11434/v1",
+            "http://192.168.1.9:1234/v1",
+        ] {
+            assert!(safe_address(ok), "{ok}");
+        }
+        assert!(!safe_address("http://8.8.8.8/v1") && !safe_address("ftp://localhost"));
+    }
+
+    #[test]
     fn takes_locales() {
         for (text, want) in [("en-GB", "en-GB"), ("ur-PK", "ur-PK"), ("es-419", "es-419")] {
             let c = parse(&format!("[voice]\nlanguage = \"{text}\"\n")).unwrap();
@@ -437,6 +683,13 @@ mod tests {
             "[voice]\nlanguage = \"en\"\n",
             "[voice]\nlanguage = \"en-us\"\n",
             "[voice]\nlanguage = \"en-US-x\"\n",
+            "[brain]\ndecides = \"\"\n",
+            "[brain]\ndecides = \"a model\"\n",
+            "[brain]\ncustom_url = \"http://example.com/v1\"\n",
+            "[brain]\ncustom_url = \"http://localhost@example.com/v1\"\n",
+            "[mouse]\nspeed = 10\n",
+            "[mouse]\nmotion = \"slow\"\n",
+            "[memory]\nkeep_days = 0\n",
             "not toml at all = = =",
         ] {
             let err = parse(bad).unwrap_err();

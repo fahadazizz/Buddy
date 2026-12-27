@@ -7,6 +7,7 @@
 pub mod action;
 pub mod brain;
 pub mod brains;
+pub mod check;
 pub mod command;
 pub mod engine;
 pub mod learning;
@@ -17,8 +18,8 @@ pub mod web;
 pub mod world;
 
 pub use action::{Action, Call, ExpectSpec};
-pub use brain::{Brain, BrainError, CheckRequest, StepAnswer, StepRequest, Thought, Verdict};
-pub use engine::{End, Person, StepLog, TaskReport};
+pub use brain::{Brain, BrainError, CheckRequest, StepAnswer, Thought, Verdict};
+pub use engine::{End, Follow, Person, StepLog, TaskReport};
 pub use mind::{MindLimits, run_mind};
 pub use world::{Control, Performed, View, World};
 

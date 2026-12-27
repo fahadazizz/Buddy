@@ -30,9 +30,14 @@ pub struct View {
     /// The numbered screenshot of the active window, when the brain takes
     /// images.
     pub image: Option<Vec<u8>>,
+    /// The front window (0: unknown): another one means the screen the
+    /// actions were chosen from is no longer in front.
+    pub handle: isize,
     /// The front window's title and app.
     pub window: Option<String>,
     pub app: Option<String>,
+    /// The site a browser in front shows ("en.wikipedia.org"), if any.
+    pub site: Option<String>,
     /// The front window's class (a console's is ConsoleWindowClass).
     pub window_class: Option<String>,
     pub controls: Vec<Control>,
@@ -41,6 +46,9 @@ pub struct View {
     pub texts: Vec<String>,
     /// Titles of the other open windows, for `switch_window`.
     pub windows: Vec<String>,
+    /// The real titles of the same windows, for Buddy's own rules only:
+    /// never told to the brain (`windows` may withhold some).
+    pub open_titles: Vec<String>,
     /// The front window is private (10a §6): Buddy does not act in it.
     pub private: bool,
     /// The front app isn't answering UI Automation.
@@ -92,6 +100,16 @@ pub trait World: Send {
     ) -> BoxFut<'a, Result<crate::command::CommandFacts, String>> {
         Box::pin(async { Err("there is no command line here".into()) })
     }
+    /// What the PC answers to a command already known to change nothing: a
+    /// look, not an action.
+    fn read_only<'a>(&'a mut self, _cmd: &'a str) -> BoxFut<'a, Result<String, String>> {
+        Box::pin(async { Err("there is no command line here".into()) })
+    }
+    /// A picture of the front window as last looked at; none when it is
+    /// private or the world has none.
+    fn picture(&mut self) -> BoxFut<'_, Option<Vec<u8>>> {
+        Box::pin(async { None })
+    }
     /// What a command would change, from PowerShell's -WhatIf (changes
     /// nothing).
     fn command_preview<'a>(&'a mut self, _cmd: &'a str) -> BoxFut<'a, Result<Vec<String>, String>> {
@@ -109,5 +127,18 @@ pub trait World: Send {
         _original: &'a str,
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async { Err("there is nothing to restore here".into()) })
+    }
+    /// Whether a path exists. Unknown counts as existing, so nothing is
+    /// taken for undoable without knowing.
+    fn exists<'a>(&'a mut self, _path: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async { true })
+    }
+    /// Moves `from` back to `to` (an undo).
+    fn move_back<'a>(&'a mut self, _from: &'a str, _to: &'a str) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Err("nothing can be moved back here".into()) })
+    }
+    /// Moves what a task created out of the person's way (an undo).
+    fn put_away<'a>(&'a mut self, _path: &'a str) -> BoxFut<'a, Result<String, String>> {
+        Box::pin(async { Err("nothing can be put away here".into()) })
     }
 }

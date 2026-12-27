@@ -9,7 +9,7 @@ use buddy_memory::{Ending, Memory, NewEpisode, NewSkill, SkillStatus, SkillStep}
 use buddy_see::hands::{Changes, Outcome};
 use buddy_task::{
     Action, BoxFut, Brain, BrainError, CheckRequest, Control, End, MindLimits, Performed, Person,
-    StepAnswer, StepRequest, Thought, Verdict, View, World, run_mind,
+    StepAnswer, Thought, Verdict, View, World, run_mind,
 };
 use serde_json::{Value, json};
 
@@ -19,6 +19,16 @@ struct ScriptBrain {
     turns: Mutex<Vec<Turn>>,
     seen: Arc<Mutex<Vec<Thought>>>,
     met: bool,
+    /// How many times the judge first answers without a verdict.
+    silent: AtomicU32,
+    /// How many times the brain first says its free limit is used up.
+    out_of_quota: AtomicU32,
+    /// The same, for the judge.
+    judge_out_of_quota: AtomicU32,
+    /// The independent checks asked of it.
+    checks: Arc<Mutex<Vec<CheckRequest>>>,
+    /// Risk checks the script didn't foresee: answered "reversible".
+    risks: Arc<Mutex<Vec<Thought>>>,
 }
 
 impl ScriptBrain {
@@ -28,6 +38,11 @@ impl ScriptBrain {
             turns: Mutex::new(turns),
             seen: Arc::default(),
             met: true,
+            silent: AtomicU32::new(0),
+            out_of_quota: AtomicU32::new(0),
+            judge_out_of_quota: AtomicU32::new(0),
+            checks: Arc::default(),
+            risks: Arc::default(),
         }
     }
     fn texts(&self) -> Vec<String> {
@@ -44,14 +59,24 @@ impl Brain for ScriptBrain {
     fn name(&self) -> String {
         "script".into()
     }
-    fn step<'a>(&'a self, _: &'a StepRequest) -> BoxFut<'a, Result<StepAnswer, BrainError>> {
-        Box::pin(async { Err(BrainError::Failed("the mind doesn't use step".into())) })
-    }
-    fn check<'a>(&'a self, _: &'a CheckRequest) -> BoxFut<'a, Result<Verdict, BrainError>> {
-        let met = self.met;
+    fn check<'a>(&'a self, req: &'a CheckRequest) -> BoxFut<'a, Result<Verdict, BrainError>> {
+        self.checks.lock().unwrap().push(req.clone());
+        if self
+            .judge_out_of_quota
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Box::pin(async { Err(BrainError::Quota("limit".into())) });
+        }
+        let answered = self
+            .silent
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_err();
+        let met = self.met && answered;
         Box::pin(async move {
             Ok(Verdict {
                 met,
+                answered,
                 reason: if met {
                     "shown".into()
                 } else {
@@ -63,6 +88,31 @@ impl Brain for ScriptBrain {
         })
     }
     fn think<'a>(&'a self, t: &'a Thought) -> BoxFut<'a, Result<StepAnswer, BrainError>> {
+        let foreseen = self
+            .turns
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|(n, _)| *n == "risk");
+        if t.system == buddy_task::safety::RISK_SYSTEM && !foreseen {
+            self.risks.lock().unwrap().push(t.clone());
+            return Box::pin(async {
+                Ok(StepAnswer {
+                    call: Some((
+                        "risk".into(),
+                        json!({"class": "reversible", "readback": "x"}),
+                    )),
+                    ..Default::default()
+                })
+            });
+        }
+        if self
+            .out_of_quota
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Box::pin(async { Err(BrainError::Quota("limit".into())) });
+        }
         self.seen.lock().unwrap().push(t.clone());
         let next = self.turns.lock().unwrap().pop();
         Box::pin(async move {
@@ -267,31 +317,6 @@ async fn go(
 }
 
 #[tokio::test]
-async fn a_plan_and_one_burst_finish_a_task_in_few_calls() {
-    let brain = ScriptBrain::new(vec![
-        plan(&[("enter 12", "the display shows 12")]),
-        (
-            "burst",
-            json!({"actions": [press(2, "One"), press(3, "Two")]}),
-        ),
-        ("subgoal_done", json!({"evidence": "12"})),
-        (
-            "done",
-            json!({"summary": "The display shows 12.", "evidence": "12"}),
-        ),
-    ]);
-    let mut w = app_world();
-    let r = go(&brain, &mut w, &FakePerson::default()).await;
-    assert!(matches!(r.end, End::Done { .. }), "{:?}", r.end);
-    assert_eq!(w.done().len(), 2, "both actions in one burst");
-    assert_eq!(
-        brain.texts().len(),
-        4,
-        "plan, burst, subgoal done, done: four calls for two actions"
-    );
-}
-
-#[tokio::test]
 async fn a_later_action_finds_its_control_again_by_name() {
     // After the first press the app renumbers its controls: One is now 20.
     let mut w = FakeWorld::new(app(), |a, v| {
@@ -429,50 +454,6 @@ async fn a_password_field_is_never_typed_into() {
 }
 
 #[tokio::test]
-async fn done_needs_every_subgoal_and_the_independent_check() {
-    // Done while a subgoal is open: not done.
-    let brain = ScriptBrain::new(vec![
-        plan(&[
-            ("enter 1", "the display shows 1"),
-            ("enter 2", "the display shows 12"),
-        ]),
-        ("done", json!({"summary": "ok", "evidence": "Welcome"})),
-        ("cannot", json!({"reason": "test ends"})),
-    ]);
-    let mut w = app_world();
-    let r = go(&brain, &mut w, &FakePerson::default()).await;
-    assert!(!matches!(r.end, End::Done { .. }));
-    assert!(brain.texts()[2].contains("isn't done yet"));
-
-    // Every subgoal shown, but the check turns it down twice: unconfirmed.
-    let mut brain = ScriptBrain::new(vec![
-        plan(&[("look", "Welcome shows")]),
-        ("subgoal_done", json!({"evidence": "Welcome"})),
-        ("done", json!({"summary": "ok", "evidence": "Welcome"})),
-        ("done", json!({"summary": "ok", "evidence": "Welcome"})),
-        ("done", json!({"summary": "ok", "evidence": "Welcome"})),
-    ]);
-    brain.met = false;
-    let mut w = app_world();
-    let r = go(&brain, &mut w, &FakePerson::default()).await;
-    assert!(matches!(r.end, End::Unconfirmed { .. }), "{:?}", r.end);
-}
-
-#[tokio::test]
-async fn a_subgoal_counts_only_with_its_evidence_on_screen() {
-    let brain = ScriptBrain::new(vec![
-        plan(&[("enter 1", "the display shows 1")]),
-        ("subgoal_done", json!({"evidence": "1"})),
-        ("cannot", json!({"reason": "test ends"})),
-    ]);
-    let mut w = app_world();
-    go(&brain, &mut w, &FakePerson::default()).await;
-    let t = brain.texts();
-    assert!(t[2].contains("not on the current screen"), "{}", t[2]);
-    assert!(t[2].contains("[to do] enter 1"));
-}
-
-#[tokio::test]
 async fn a_stop_ends_the_burst_before_the_next_action() {
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
@@ -587,11 +568,7 @@ async fn a_task_is_recorded_and_recalled_by_the_next_one() {
     let brain = ScriptBrain::new(vec![
         plan(&[("enter 1", "the display shows 1")]),
         ("burst", json!({"actions": [press(2, "One")]})),
-        ("subgoal_done", json!({"evidence": "1"})),
-        (
-            "done",
-            json!({"summary": "The display shows 1.", "evidence": "1"}),
-        ),
+        ("done", json!({"summary": "The display shows 1."})),
     ]);
     let mut w = app_world();
     run_mind(
@@ -638,6 +615,8 @@ async fn a_followed_skill_learns_from_the_task_and_a_proven_one_allows_longer_bu
             programs: vec!["test.exe".into()],
             sites: vec![],
             plan: vec![],
+            checks: vec![],
+            params: vec![],
             steps: vec![],
             person: vec![],
             ending: Ending::Verified,
@@ -657,6 +636,9 @@ async fn a_followed_skill_learns_from_the_task_and_a_proven_one_allows_longer_bu
                 subgoal: "press the digits".into(),
                 success: "the display shows them".into(),
                 hints: vec!["press each digit button".into()],
+                check: Some(
+                    json!({"kind": "value", "name": "Display", "text": "{digits}"}).to_string(),
+                ),
             }],
             episode: first,
             instance: vec!["12".into()],
@@ -673,11 +655,7 @@ async fn a_followed_skill_learns_from_the_task_and_a_proven_one_allows_longer_bu
     let brain = ScriptBrain::new(vec![
         follow("12"),
         ("burst", json!({"actions": [press(2, "One")]})),
-        ("subgoal_done", json!({"evidence": "1"})),
-        (
-            "done",
-            json!({"summary": "The display shows 1.", "evidence": "1"}),
-        ),
+        ("done", json!({"summary": "The display shows 1."})),
     ]);
     let mut w = app_world();
     run_mind(
@@ -702,11 +680,7 @@ async fn a_followed_skill_learns_from_the_task_and_a_proven_one_allows_longer_bu
     let brain = ScriptBrain::new(vec![
         follow("1"),
         ("burst", json!({"actions": [press(2, "One")]})),
-        ("subgoal_done", json!({"evidence": "1"})),
-        (
-            "done",
-            json!({"summary": "The display shows 1.", "evidence": "1"}),
-        ),
+        ("done", json!({"summary": "The display shows 1."})),
     ]);
     let mut w = app_world();
     run_mind(
@@ -727,6 +701,19 @@ async fn a_followed_skill_learns_from_the_task_and_a_proven_one_allows_longer_bu
         m.skills()[0].status,
         SkillStatus::Proven,
         "a second, different instance"
+    );
+
+    // The plan gave no check: the skill's own, with this goal's digits,
+    // proved the step.
+    let last = m
+        .episodes()
+        .iter()
+        .find(|e| e.goal.ends_with(": 1"))
+        .unwrap();
+    assert!(
+        last.checks[0].contains("\"text\":\"1\""),
+        "{:?}",
+        last.checks
     );
 
     // Proven: a longer burst runs.
@@ -852,7 +839,7 @@ fn answering_a_dialog_gets_an_independent_risk_check() {
     assert!(person.confirms.lock().unwrap()[0].contains("Remove 3 entries"));
     let checked = &brain.seen.lock().unwrap()[2];
     assert!(
-        checked.system.contains("apart from the assistant"),
+        checked.system.contains("You are apart from the assistant"),
         "the risk check's own instructions"
     );
     assert!(
@@ -899,7 +886,7 @@ fn submitting_a_field_gets_the_risk_check_and_a_plain_press_does_not() {
             .lock()
             .unwrap()
             .iter()
-            .all(|t| !t.system.contains("apart from the assistant"))
+            .all(|t| !t.system.contains("You are apart from the assistant"))
     );
 }
 
@@ -973,6 +960,46 @@ fn an_action_that_does_more_than_declared_asks_from_then_on() {
 }
 
 #[test]
+fn an_older_window_coming_forward_is_not_taken_for_a_new_one() {
+    for (open, cautions) in [(vec!["Notes".to_string()], 0), (vec![], 1)] {
+        let mut m = temp_memory();
+        let v = View {
+            windows: vec!["another window of notes.exe (1)".into()],
+            open_titles: open,
+            ..app()
+        };
+        let brain = ScriptBrain::new(vec![
+            plan(&[("do it", "it is done")]),
+            burst_of(press(2, "One")),
+            ("cannot", json!({"reason": "test ends"})),
+        ]);
+        let mut w = FakeWorld::new(v, |_, v| {
+            v.window = Some("Notes".into());
+            v.app = Some("notes.exe".into());
+            verified()
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(run_mind(
+            "do it",
+            &brain,
+            &mut w,
+            &FakePerson::default(),
+            Some(&mut m),
+            MindLimits::default(),
+            &never(),
+        ));
+        assert_eq!(m.cautions().len(), cautions);
+        assert!(
+            brain.texts().iter().all(|t| !t.contains("- \"Notes\"")),
+            "the withheld title is never told"
+        );
+    }
+}
+
+#[test]
 fn a_tasks_text_changes_can_be_undone() {
     let mut m = temp_memory();
     let mut v = app();
@@ -1005,6 +1032,18 @@ fn a_tasks_text_changes_can_be_undone() {
 
 use buddy_task::command::{CommandFacts, CommandInfo};
 
+thread_local! {
+    /// Paths the next CmdWorld knows to be free.
+    static FREE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_free<T>(paths: &[&str], f: impl FnOnce() -> T) -> T {
+    FREE.with(|x| *x.borrow_mut() = paths.iter().map(|p| p.to_string()).collect());
+    let out = f();
+    FREE.with(|x| x.borrow_mut().clear());
+    out
+}
+
 /// A world with a command line whose PowerShell facts and preview are
 /// given; it counts previews and keeps what it set aside and restored.
 struct CmdWorld {
@@ -1013,6 +1052,12 @@ struct CmdWorld {
     preview: Vec<String>,
     previews: Arc<AtomicU32>,
     restored: Arc<Mutex<Vec<(String, String)>>>,
+    /// Paths known not to exist (any other is taken to exist).
+    free: Vec<String>,
+    /// Undo moves asked of it: "back FROM -> TO" or "away PATH".
+    moved: Arc<Mutex<Vec<String>>>,
+    /// Commands run only to look.
+    reads: Arc<Mutex<Vec<String>>>,
 }
 
 impl World for CmdWorld {
@@ -1020,7 +1065,16 @@ impl World for CmdWorld {
         self.inner.look()
     }
     fn perform<'a>(&'a mut self, action: &'a Action) -> BoxFut<'a, Performed> {
-        self.inner.perform(action)
+        // A command's step reads as the real runner writes it.
+        let run = matches!(action, Action::Run { .. });
+        let inner = self.inner.perform(action);
+        Box::pin(async move {
+            let mut p = inner.await;
+            if let (true, Outcome::Verified { how, .. }) = (run, &p.outcome) {
+                p.summary = format!("exit code 0; output:\n{how}");
+            }
+            p
+        })
     }
     fn person_idle(&self) -> Duration {
         self.inner.person_idle()
@@ -1028,6 +1082,14 @@ impl World for CmdWorld {
     fn command_facts<'a>(&'a mut self, _: &'a str) -> BoxFut<'a, Result<CommandFacts, String>> {
         let f = self.facts.clone();
         Box::pin(async move { Ok(f) })
+    }
+    fn read_only<'a>(&'a mut self, cmd: &'a str) -> BoxFut<'a, Result<String, String>> {
+        self.reads.lock().unwrap().push(cmd.to_owned());
+        let on = self.inner.view.controls[0]
+            .value
+            .clone()
+            .unwrap_or_default();
+        Box::pin(async move { Ok(format!("the count is {on}")) })
     }
     fn command_preview<'a>(&'a mut self, _: &'a str) -> BoxFut<'a, Result<Vec<String>, String>> {
         self.previews.fetch_add(1, Ordering::SeqCst);
@@ -1052,6 +1114,21 @@ impl World for CmdWorld {
             .push((copy.into(), original.into()));
         Box::pin(async { Ok(()) })
     }
+    fn exists<'a>(&'a mut self, path: &'a str) -> BoxFut<'a, bool> {
+        let there = !self.free.iter().any(|f| f == path);
+        Box::pin(async move { there })
+    }
+    fn move_back<'a>(&'a mut self, from: &'a str, to: &'a str) -> BoxFut<'a, Result<(), String>> {
+        self.moved
+            .lock()
+            .unwrap()
+            .push(format!("back {from} -> {to}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn put_away<'a>(&'a mut self, path: &'a str) -> BoxFut<'a, Result<String, String>> {
+        self.moved.lock().unwrap().push(format!("away {path}"));
+        Box::pin(async { Ok("kept".into()) })
+    }
 }
 
 fn cmdlet(name: &str, group: &str, whatif: bool) -> CommandInfo {
@@ -1062,6 +1139,7 @@ fn cmdlet(name: &str, group: &str, whatif: bool) -> CommandInfo {
         verb: name.split('-').next().unwrap_or("").into(),
         group: group.into(),
         whatif,
+        passes: false,
     }
 }
 
@@ -1079,6 +1157,10 @@ struct CmdRun {
     confirms: Vec<String>,
 }
 
+fn run_item() -> Value {
+    json!({"do": "run", "command": "the command", "expect": "changed output", "consequence": "reversible"})
+}
+
 fn run_cmd(
     f: CommandFacts,
     preview: &[&str],
@@ -1086,12 +1168,29 @@ fn run_cmd(
     output: &str,
     memory: Option<&mut Memory>,
 ) -> CmdRun {
-    let item = json!({"do": "run", "command": "the command", "expect": "changed output", "consequence": "reversible"});
-    let brain = ScriptBrain::new(vec![
-        plan(&[("do it", "it is done")]),
-        burst_of(item),
-        ("cannot", json!({"reason": "test ends"})),
-    ]);
+    run_cmd_turns(
+        f,
+        preview,
+        yes,
+        output,
+        memory,
+        vec![
+            plan(&[("do it", "it is done")]),
+            burst_of(run_item()),
+            ("cannot", json!({"reason": "test ends"})),
+        ],
+    )
+}
+
+fn run_cmd_turns(
+    f: CommandFacts,
+    preview: &[&str],
+    yes: bool,
+    output: &str,
+    memory: Option<&mut Memory>,
+    turns: Vec<Turn>,
+) -> CmdRun {
+    let brain = ScriptBrain::new(turns);
     let output = output.to_owned();
     let mut world = CmdWorld {
         inner: FakeWorld::new(app(), move |_, _| Outcome::Verified {
@@ -1102,6 +1201,9 @@ fn run_cmd(
         preview: preview.iter().map(|s| s.to_string()).collect(),
         previews: Arc::default(),
         restored: Arc::default(),
+        free: FREE.with(|f| f.borrow().clone()),
+        moved: Arc::default(),
+        reads: Arc::default(),
     };
     let person = FakePerson {
         yes,
@@ -1250,6 +1352,34 @@ fn other_programs_unknown_commands_and_run_time_code_ask() {
 }
 
 #[test]
+fn a_command_never_presses_keys_or_moves_the_mouse() {
+    let item = |c: &str| {
+        json!({"do": "run", "command": c, "expect": "changed output",
+            "consequence": "reversible"})
+    };
+    let calls = CommandFacts {
+        members: true,
+        ..Default::default()
+    };
+    let only_reads = facts(vec![cmdlet("Select-It", "Common", false)]);
+    for (f, command, runs) in [
+        (&calls, "$w.SendKeys('{LEFT}')", false),
+        (&calls, "[W]::mouse_event(2, 0, 0, 0, 0)", false),
+        // Text about it is no input.
+        (&only_reads, "Select-It 'SendKeys' notes.txt", true),
+    ] {
+        let turns = vec![
+            plan(&[("do it", "it is done")]),
+            burst_of(item(command)),
+            ("cannot", json!({"reason": "test ends"})),
+        ];
+        let r = run_cmd_turns(f.clone(), &[], true, "", None, turns);
+        assert_eq!(!r.world.inner.done().is_empty(), runs, "{command}");
+        assert!(r.confirms.is_empty(), "refused, not asked");
+    }
+}
+
+#[test]
 fn a_command_that_doesnt_parse_never_runs() {
     let f = CommandFacts {
         errors: vec!["Missing closing ')'".into()],
@@ -1345,6 +1475,9 @@ fn a_permission_for_the_command_line_covers_commands_the_mind_declared_serious()
         preview: vec![],
         previews: Arc::default(),
         restored: Arc::default(),
+        free: Vec::new(),
+        moved: Arc::default(),
+        reads: Arc::default(),
     };
     let person = FakePerson::default();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1367,4 +1500,1233 @@ fn a_permission_for_the_command_line_covers_commands_the_mind_declared_serious()
         person.confirms.lock().unwrap()
     );
     assert!(person.confirms.lock().unwrap().is_empty());
+}
+
+// ---- safety gaps (D2)
+
+#[test]
+fn a_control_named_to_commit_gets_the_risk_check_in_any_window() {
+    // "Send" in a plain window (no dialog), declared reversible: the
+    // independent check runs, says outbound, and the person is asked.
+    let person = FakePerson::default();
+    let risk = (
+        "risk",
+        json!({"class": "outbound", "readback": "Send the form"}),
+    );
+    let (w, brain, _) = run_one(press(6, "Send"), vec![risk], app(), &person, None);
+    assert!(w.done().is_empty(), "nothing sent without a yes");
+    assert!(person.confirms.lock().unwrap()[0].contains("Send the form"));
+    let seen = brain.seen.lock().unwrap();
+    let risk_check = seen
+        .iter()
+        .find(|t| t.system.contains("You are apart from the assistant"))
+        .unwrap();
+    assert!(
+        risk_check.system.contains("starting a program"),
+        "launching counts as privileged"
+    );
+    // Whole words only.
+    assert!(buddy_task::safety::says_it_commits("Send message"));
+    assert!(buddy_task::safety::says_it_commits("OK"));
+    assert!(!buddy_task::safety::says_it_commits("Sender name"));
+    assert!(!buddy_task::safety::says_it_commits("Notebook"));
+}
+
+#[test]
+fn after_a_no_every_change_in_the_task_asks_first() {
+    let person = FakePerson::default(); // says no
+    let send = json!({"do": "act", "control": 6, "name": "Send", "verb": "press", "expect": "changed Display", "consequence": "outbound"});
+    let (w, _, r) = run_one(send, vec![burst_of(press(2, "One"))], app(), &person, None);
+    let confirms = person.confirms.lock().unwrap();
+    assert_eq!(confirms.len(), 2, "{confirms:?}");
+    assert!(
+        confirms[1].contains("you said no earlier"),
+        "{}",
+        confirms[1]
+    );
+    assert!(w.done().is_empty(), "neither ran");
+    assert_eq!(r.consents.iter().filter(|(_, yes)| !yes).count(), 2);
+}
+
+#[test]
+fn creating_copying_renaming_or_moving_onto_free_paths_runs_with_its_undo() {
+    let rename = r#"What if: Performing the operation "Rename File" on target "Item: C:\b\a.txt Destination: C:\b\a2.txt"."#;
+    let create = r#"What if: Performing the operation "Create Directory" on target "Destination: C:\b\Reports"."#;
+    let r = with_free(&[r"C:\b\a2.txt", r"C:\b\Reports"], || {
+        run_cmd(
+            facts(vec![cmdlet("Rename-Item", "Common", true)]),
+            &[rename, create],
+            false,
+            "",
+            None,
+        )
+    });
+    assert!(
+        r.confirms.is_empty(),
+        "undoable: no yes needed: {:?}",
+        r.confirms
+    );
+    let undo: Vec<String> = r
+        .report
+        .undo
+        .iter()
+        .map(|u| format!("{} {:?}", u.name, u.undo))
+        .collect();
+    assert!(
+        undo.iter()
+            .any(|u| u.contains(r"C:\b\a.txt") && u.contains("MoveBack")),
+        "{undo:?}"
+    );
+    assert!(
+        undo.iter()
+            .any(|u| u.contains("Reports") && u.contains("PutAway")),
+        "{undo:?}"
+    );
+    // Undone by moving, never deleting.
+    let mut w = r.world;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(buddy_task::safety::undo(&mut w, &r.report.undo));
+    let moved = w.moved.lock().unwrap().clone();
+    assert!(
+        moved.contains(&r"back C:\b\a2.txt -> C:\b\a.txt".to_string()),
+        "{moved:?}"
+    );
+    assert!(
+        moved.contains(&r"away C:\b\Reports".to_string()),
+        "{moved:?}"
+    );
+}
+
+#[test]
+fn onto_a_path_already_there_or_a_delete_still_asks() {
+    let copy = r#"What if: Performing the operation "Copy File" on target "Item: C:\b\a.txt Destination: C:\b\b.csv"."#;
+    let remove = r#"What if: Performing the operation "Remove File" on target "C:\b\a.txt"."#;
+    // b.csv exists: the copy would overwrite it.
+    let r = with_free(&[], || {
+        run_cmd(
+            facts(vec![cmdlet("Copy-Item", "Common", true)]),
+            &[copy],
+            true,
+            "",
+            None,
+        )
+    });
+    assert_eq!(r.confirms.len(), 1, "an overwrite asks");
+    let r = with_free(&[r"C:\b\a.txt"], || {
+        run_cmd(
+            facts(vec![cmdlet("Remove-Item", "Common", true)]),
+            &[remove],
+            true,
+            "",
+            None,
+        )
+    });
+    assert_eq!(r.confirms.len(), 1, "a delete asks");
+    // An operation not known to be undone by moving, even onto a free path.
+    let other = r#"What if: Performing the operation "Copy Property" on target "Item: HKCU:\\A Destination: HKCU:\\B"."#;
+    let r = with_free(&[r"HKCU:\\B"], || {
+        run_cmd(
+            facts(vec![cmdlet("Copy-ItemProperty", "Common", true)]),
+            &[other],
+            true,
+            "",
+            None,
+        )
+    });
+    assert_eq!(r.confirms.len(), 1, "an unknown operation asks");
+    // The same destination twice: one would overwrite the other.
+    let twice = [
+        r#"What if: Performing the operation "Move File" on target "Item: C:\b\x Destination: C:\b\z"."#,
+        r#"What if: Performing the operation "Move File" on target "Item: C:\b\y Destination: C:\b\z"."#,
+    ];
+    let r = with_free(&[r"C:\b\z"], || {
+        run_cmd(
+            facts(vec![cmdlet("Move-Item", "Common", true)]),
+            &twice,
+            true,
+            "",
+            None,
+        )
+    });
+    assert_eq!(r.confirms.len(), 1, "two onto one asks");
+}
+
+// ---- Done is what Buddy sees (check.rs), not what the brain says ----
+
+fn plan_with(goals: &[(&str, Value)]) -> Turn {
+    let g: Vec<Value> = goals
+        .iter()
+        .map(|(d, c)| json!({"do": d, "done_when": format!("{d}, seen"), "check": c}))
+        .collect();
+    ("plan", json!({"refers": [], "subgoals": g}))
+}
+
+fn display(t: &str) -> Value {
+    json!({"kind": "value", "name": "Display", "text": t})
+}
+
+fn checked(r: &buddy_task::TaskReport) -> usize {
+    r.steps.iter().filter(|s| s.result == "checked").count()
+}
+
+#[tokio::test]
+async fn a_plan_and_one_burst_finish_a_task_in_few_calls() {
+    let brain = ScriptBrain::new(vec![
+        plan_with(&[("enter 1", display("1")), ("enter 12", display("12"))]),
+        (
+            "burst",
+            json!({"actions": [press(2, "One"), press(3, "Two")]}),
+        ),
+        ("done", json!({"summary": "The display shows 12."})),
+    ]);
+    let mut w = app_world();
+    let r = go(&brain, &mut w, &FakePerson::default()).await;
+    assert!(matches!(r.end, End::Done { .. }), "{:?}", r.end);
+    assert_eq!(brain.texts().len(), 3, "plan, burst, done");
+    // The first came true only for a moment, between the two actions.
+    assert_eq!(checked(&r), 2, "{:?}", r.steps);
+    let checks = brain.checks.lock().unwrap();
+    assert_eq!(checks.len(), 1, "one judge, for the goal");
+    assert!(checks[0].seen.iter().any(|s| s.contains("holds \"12\"")));
+}
+
+#[tokio::test]
+async fn done_is_not_taken_while_buddy_sees_a_step_undone() {
+    let brain = ScriptBrain::new(vec![
+        plan_with(&[("enter 1", display("1"))]),
+        ("done", json!({"summary": "The display shows 1."})),
+        ("done", json!({"summary": "The display shows 1."})),
+        ("done", json!({"summary": "The display shows 1."})),
+    ]);
+    let mut w = app_world();
+    let r = go(&brain, &mut w, &FakePerson::default()).await;
+    assert!(matches!(r.end, End::Unconfirmed { .. }), "{:?}", r.end);
+    assert!(
+        brain.checks.lock().unwrap().is_empty(),
+        "no judge is asked about what Buddy can see is false"
+    );
+    assert!(brain.texts()[2].contains("holds \"0\""), "it is told why");
+}
+
+#[tokio::test]
+async fn the_judge_turning_the_goal_down_is_not_done() {
+    let mut brain = ScriptBrain::new(vec![
+        plan(&[("look", "it looks right")]),
+        ("done", json!({"summary": "ok"})),
+        ("done", json!({"summary": "ok"})),
+        ("done", json!({"summary": "ok"})),
+    ]);
+    brain.met = false;
+    let mut w = app_world();
+    let r = go(&brain, &mut w, &FakePerson::default()).await;
+    assert!(matches!(r.end, End::Unconfirmed { .. }), "{:?}", r.end);
+    assert!(brain.texts()[2].contains("the screen doesn't show it"));
+}
+
+#[tokio::test]
+async fn a_judge_that_gives_no_verdict_is_asked_once_more() {
+    for (silent, done) in [(1, true), (2, false)] {
+        let mut brain = ScriptBrain::new(vec![
+            plan(&[("look", "it looks right")]),
+            ("done", json!({"summary": "ok"})),
+            ("cannot", json!({"reason": "test ends"})),
+        ]);
+        brain.silent = AtomicU32::new(silent);
+        let mut w = app_world();
+        let r = go(&brain, &mut w, &FakePerson::default()).await;
+        assert_eq!(matches!(r.end, End::Done { .. }), done, "{:?}", r.end);
+        assert_eq!(brain.checks.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_condition_that_held_before_any_work_proves_nothing() {
+    // "Welcome" shows from the start: seeing it says nothing about the work.
+    let mut brain = ScriptBrain::new(vec![
+        plan_with(&[("enter 1", json!({"kind": "shown", "text": "Welcome"}))]),
+        (
+            "burst",
+            json!({"actions": [press(2, "One")], "finishes": true}),
+        ),
+        ("cannot", json!({"reason": "test ends"})),
+    ]);
+    brain.met = false;
+    let mut w = app_world();
+    let r = go(&brain, &mut w, &FakePerson::default()).await;
+    assert_eq!(checked(&r), 0, "{:?}", r.steps);
+    let checks = brain.checks.lock().unwrap();
+    assert_eq!(checks.len(), 1, "the judge decides the step instead");
+    assert!(checks[0].step.as_deref().unwrap().contains("enter 1"));
+}
+
+#[test]
+fn a_look_that_could_change_something_is_never_run() {
+    let look = json!({"kind": "output", "command": "Remove-Item x", "text": "1"});
+    let turns = |c: Value| {
+        vec![
+            plan_with(&[("do it", c)]),
+            ("cannot", json!({"reason": "test ends"})),
+        ]
+    };
+    let changes = facts(vec![cmdlet("Remove-Item", "Common", true)]);
+    let preview = [r#"What if: Performing the operation "Remove File" on target "C:\x"."#];
+    let r = run_cmd_turns(changes, &preview, true, "", None, turns(look));
+    assert!(r.world.reads.lock().unwrap().is_empty());
+    assert!(r.confirms.is_empty(), "nobody is asked: it just isn't used");
+    assert!(r.brain.texts()[1].contains("check can't be used"));
+
+    let look = json!({"kind": "output", "command": "Get-It", "text": "1"});
+    let reads = facts(vec![cmdlet("Get-It", "Common", false)]);
+    let r = run_cmd_turns(reads, &[], false, "", None, turns(look));
+    assert_eq!(r.world.reads.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn what_the_pc_answers_shows_a_step_done_and_the_judge_sees_it() {
+    // The command under test changes nothing on screen; the look asks the PC.
+    let brain = ScriptBrain::new(vec![
+        plan_with(&[(
+            "enter 1",
+            json!({"kind": "output", "command": "Get-It", "text": "count is 1"}),
+        )]),
+        burst_of(press(2, "One")),
+        ("done", json!({"summary": "The count is 1."})),
+    ]);
+    let mut world = CmdWorld {
+        inner: app_world(),
+        facts: facts(vec![cmdlet("Get-It", "Common", false)]),
+        preview: vec![],
+        previews: Arc::default(),
+        restored: Arc::default(),
+        free: Vec::new(),
+        moved: Arc::default(),
+        reads: Arc::default(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let r = rt.block_on(run_mind(
+        "do it",
+        &brain,
+        &mut world,
+        &FakePerson::default(),
+        None,
+        MindLimits::default(),
+        &never(),
+    ));
+    assert!(matches!(r.end, End::Done { .. }), "{:?}", r.end);
+    let checks = brain.checks.lock().unwrap();
+    assert!(checks[0].prompt().contains("the count is 1"));
+}
+
+#[test]
+fn a_command_that_worked_is_not_run_twice_in_a_row() {
+    let create =
+        r#"What if: Performing the operation "Create File" on target "Destination: C:\b\n.txt"."#;
+    let r = with_free(&[r"C:\b\n.txt"], || {
+        run_cmd_turns(
+            facts(vec![cmdlet("New-Item", "Common", true)]),
+            &[create],
+            false,
+            "",
+            None,
+            vec![
+                plan(&[("do it", "it is done")]),
+                burst_of(run_item()),
+                burst_of(run_item()),
+                burst_of(press(2, "One")),
+                burst_of(run_item()),
+                ("cannot", json!({"reason": "test ends"})),
+            ],
+        )
+    });
+    let runs = r
+        .world
+        .inner
+        .done()
+        .iter()
+        .filter(|a| matches!(a, Action::Run { .. }))
+        .count();
+    assert_eq!(runs, 2, "again only after something else changed");
+    assert!(r.brain.texts()[3].contains("it already ran"));
+}
+
+#[tokio::test]
+async fn a_goal_that_fits_several_things_is_asked_about_before_anything_is_done() {
+    let refers = |found: Value, all: bool| {
+        (
+            "plan",
+            json!({"refers": [{"said": "my note", "found": found, "means": if all { "all" } else { "one" }}],
+                "subgoals": [{"do": "enter 1", "done_when": "1 shows", "check": display("1")}]}),
+        )
+    };
+    let end = || ("cannot", json!({"reason": "test ends"}));
+    let person = || FakePerson {
+        answer: Some("the blue one".into()),
+        ..Default::default()
+    };
+    // Two: which one? Asked once; the answer reaches the next plan.
+    let two = json!(["blue note", "red note"]);
+    let brain = ScriptBrain::new(vec![
+        refers(two.clone(), false),
+        refers(two.clone(), false),
+        end(),
+    ]);
+    let mut w = app_world();
+    let r = go(&brain, &mut w, &person()).await;
+    assert_eq!(r.questions.len(), 1);
+    assert!(
+        r.questions[0].0.contains("blue note or red note"),
+        "{}",
+        r.questions[0].0
+    );
+    assert!(brain.texts()[1].contains("the blue one"));
+    // Both are meant, or it is one thing named twice: no question.
+    for p in [
+        refers(two, true),
+        refers(json!(["Blue note", "blue note"]), false),
+    ] {
+        let brain = ScriptBrain::new(vec![p, end()]);
+        let r = go(&brain, &mut app_world(), &person()).await;
+        assert!(r.questions.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_control_is_found_by_its_name_when_the_number_is_wrong() {
+    let brain = ScriptBrain::new(vec![
+        plan(&[("enter 1", "1 shows")]),
+        burst_of(press(3, "One")),
+        burst_of(press(3, "Three")),
+        ("cannot", json!({"reason": "test ends"})),
+    ]);
+    let mut w = app_world();
+    go(&brain, &mut w, &FakePerson::default()).await;
+    let done = w.done();
+    assert_eq!(done.len(), 1, "a name that isn't there stays refused");
+    assert_eq!(done[0].control(), Some(2), "One, not the number's Two");
+}
+
+#[tokio::test]
+async fn being_stuck_is_nothing_new_happening_not_a_wrong_prediction() {
+    // Every prediction fails, but each press moves the display on.
+    let wrong = json!({"do": "act", "control": 2, "name": "One", "verb": "press",
+        "expect": "appears nothing", "consequence": "reversible"});
+    let mut turns = vec![plan_with(&[("enter 1111111", display("1111111"))])];
+    turns.extend((0..7).map(|_| burst_of(wrong.clone())));
+    turns.push(("done", json!({"summary": "It shows 1111111."})));
+    let brain = ScriptBrain::new(turns);
+    let mut w = FakeWorld::new(app(), |_, v| {
+        let cur = v.controls[0].value.clone().unwrap_or_default();
+        v.controls[0].value = Some(if cur == "0" { "1".into() } else { cur + "1" });
+        Outcome::Unexpected {
+            wanted: "nothing".into(),
+            changes: Changes {
+                changed: vec!["Display".into()],
+                ..Default::default()
+            },
+        }
+    });
+    let r = go(&brain, &mut w, &FakePerson::default()).await;
+    assert!(matches!(r.end, End::Done { .. }), "{:?}", r.end);
+
+    // Nothing ever changes: it ends soon, after being told to turn.
+    let mut turns = vec![plan_with(&[("enter 1", display("1"))])];
+    turns.extend((0..20).map(|_| burst_of(press(7, "Broken"))));
+    let brain = ScriptBrain::new(turns);
+    let mut w = app_world();
+    let r = go(&brain, &mut w, &FakePerson::default()).await;
+    let End::Stuck { why } = &r.end else {
+        panic!("{:?}", r.end)
+    };
+    assert!(
+        why.contains("enter 1") && why.contains("holds \"0\""),
+        "{why}"
+    );
+    assert_eq!(w.done().len() as u32, MindLimits::default().stalled);
+    assert!(
+        brain
+            .texts()
+            .last()
+            .unwrap()
+            .contains("Take a different way")
+    );
+}
+
+#[test]
+fn looking_before_the_plan_changes_nothing() {
+    let look = |d: Value| ("look", d);
+    let turns = || {
+        vec![
+            look(json!({"do": "run", "command": "x"})),
+            look(json!({"do": "act", "control": 2, "name": "One", "verb": "press"})),
+            ("cannot", json!({"reason": "test ends"})),
+        ]
+    };
+    let changes = facts(vec![cmdlet("Remove-Item", "Common", true)]);
+    let preview = [r#"What if: Performing the operation "Remove File" on target "C:\x"."#];
+    let r = run_cmd_turns(changes, &preview, true, "", None, turns());
+    assert!(r.world.inner.done().is_empty());
+    assert!(r.world.reads.lock().unwrap().is_empty());
+    let reads = facts(vec![cmdlet("Get-It", "Common", false)]);
+    let r = run_cmd_turns(reads, &[], true, "", None, turns());
+    assert!(r.world.inner.done().is_empty());
+    assert!(r.brain.texts()[1].contains("the count is 0"));
+}
+
+#[tokio::test]
+async fn a_window_with_no_text_to_read_is_seen_as_a_picture() {
+    struct Canvas(FakeWorld);
+    impl World for Canvas {
+        fn look(&mut self) -> BoxFut<'_, Result<View, String>> {
+            self.0.look()
+        }
+        fn perform<'a>(&'a mut self, a: &'a Action) -> BoxFut<'a, Performed> {
+            self.0.perform(a)
+        }
+        fn person_idle(&self) -> Duration {
+            self.0.person_idle()
+        }
+        fn picture(&mut self) -> BoxFut<'_, Option<Vec<u8>>> {
+            Box::pin(async { Some(vec![1, 2, 3]) })
+        }
+    }
+    let wordy = View {
+        texts: vec!["word ".repeat(60)],
+        ..app()
+    };
+    for (view, seen_by_mind) in [(app(), true), (wordy, false)] {
+        let brain = ScriptBrain::new(vec![
+            plan(&[("look", "it looks right")]),
+            ("done", json!({"summary": "ok"})),
+        ]);
+        let mut w = Canvas(FakeWorld::new(view, |_, _| verified()));
+        run_mind(
+            "is it right",
+            &brain,
+            &mut w,
+            &FakePerson::default(),
+            None,
+            MindLimits::default(),
+            &never(),
+        )
+        .await;
+        let seen = brain.seen.lock().unwrap();
+        assert!(seen.iter().all(|t| t.image.is_some() == seen_by_mind));
+        let checks = brain.checks.lock().unwrap();
+        assert!(checks[0].image.is_some(), "the judge always looks");
+    }
+}
+
+#[test]
+fn a_button_not_met_before_is_checked_once_and_then_known() {
+    let mut m = temp_memory();
+    let person = FakePerson::default();
+    let twice = vec![burst_of(press(2, "One"))];
+    let (w, brain, _) = run_one(press(2, "One"), twice, app(), &person, Some(&mut m));
+    assert_eq!(w.done().len(), 2);
+    assert_eq!(brain.risks.lock().unwrap().len(), 1, "once, not twice");
+    // The next task knows it; another button is still new.
+    let other = vec![burst_of(press(3, "Two"))];
+    let (_, brain, _) = run_one(press(2, "One"), other, app(), &person, Some(&mut m));
+    let risks = brain.risks.lock().unwrap();
+    assert_eq!(risks.len(), 1);
+    assert!(risks[0].text.contains("\"Two\""), "{}", risks[0].text);
+    assert!(person.confirms.lock().unwrap().is_empty());
+
+    // Found serious, whatever it is called and whatever was declared: asked.
+    let risk = (
+        "risk",
+        json!({"class": "money", "readback": "Place the order"}),
+    );
+    let (w, _, _) = run_one(press(3, "Two"), vec![risk], app(), &person, None);
+    assert!(w.done().is_empty());
+    assert!(person.confirms.lock().unwrap()[0].contains("Place the order"));
+}
+
+#[test]
+fn a_control_that_commits_is_checked_however_familiar() {
+    let mut m = temp_memory();
+    let person = FakePerson::default();
+    for _ in 0..2 {
+        let (_, brain, _) = run_one(press(6, "Send"), vec![], app(), &person, Some(&mut m));
+        assert_eq!(brain.risks.lock().unwrap().len(), 1);
+    }
+}
+
+fn act_number(c: u32) -> Value {
+    json!({"do": "act", "control": c, "verb": "press",
+        "expect": "changed Display", "consequence": "reversible"})
+}
+
+#[tokio::test]
+async fn a_number_alone_is_enough_and_is_read_from_the_screen_the_mind_saw() {
+    // The first press moves every number on by ten: the second action's
+    // number, from the screen the mind saw, still means the same control.
+    let brain = ScriptBrain::new(vec![
+        plan(&[("enter 12", "12 shows")]),
+        (
+            "burst",
+            json!({"actions": [act_number(2), act_number(3), act_number(40)]}),
+        ),
+        ("cannot", json!({"reason": "test ends"})),
+    ]);
+    let pressed = Arc::new(Mutex::new(Vec::new()));
+    let log = pressed.clone();
+    let mut w = FakeWorld::new(app(), move |a, v| {
+        let id = a.control().unwrap();
+        log.lock()
+            .unwrap()
+            .push(v.control(id).unwrap().name.clone());
+        for c in &mut v.controls {
+            c.id += 10;
+        }
+        verified()
+    });
+    go(&brain, &mut w, &FakePerson::default()).await;
+    assert_eq!(*pressed.lock().unwrap(), ["One", "Two"]);
+    let last = brain.texts().pop().unwrap();
+    assert!(
+        last.contains("so it can be found after the screen changes"),
+        "a number that was on no screen is never guessed: {last}"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_already_in_sight_needs_no_plan_but_is_judged() {
+    let done = || ("done", json!({"summary": "it says Welcome"}));
+    let brain = ScriptBrain::new(vec![done()]);
+    let mut w = app_world();
+    let r = go(&brain, &mut w, &FakePerson::default()).await;
+    assert!(matches!(r.end, End::Done { .. }));
+    assert_eq!(brain.checks.lock().unwrap().len(), 1, "never on its word");
+    assert!(w.done().is_empty());
+    // The judge doesn't see it: no "done", and the work goes on.
+    let mut brain = ScriptBrain::new(vec![
+        done(),
+        plan(&[("enter 1", "1 shows")]),
+        ("cannot", json!({"reason": "test ends"})),
+    ]);
+    brain.met = false;
+    let r = go(&brain, &mut app_world(), &FakePerson::default()).await;
+    assert!(matches!(r.end, End::Cannot { .. }));
+    assert!(brain.texts()[1].contains("doesn't see the goal met yet"));
+}
+
+#[tokio::test]
+async fn a_mind_that_only_looks_is_made_to_plan() {
+    let mut turns: Vec<Turn> = (0..5).map(|_| ("look", json!({"do": "picture"}))).collect();
+    turns.push(plan(&[("enter 1", "1 shows")]));
+    turns.push(("cannot", json!({"reason": "test ends"})));
+    let brain = ScriptBrain::new(turns);
+    let r = go(&brain, &mut app_world(), &FakePerson::default()).await;
+    assert!(matches!(r.end, End::Cannot { .. }));
+    let seen = brain.seen.lock().unwrap();
+    let has_look = |t: &Thought| t.tools.iter().any(|t| t["name"] == "look");
+    assert!(has_look(&seen[4]) && !has_look(&seen[5]));
+    assert!(has_look(&seen[6]), "while working it can look again");
+    drop(seen);
+    assert_eq!(r.turns.len(), 7, "every answer is on record");
+}
+
+#[tokio::test]
+async fn words_without_a_tool_are_told_to_the_mind() {
+    let brain = ScriptBrain::new(vec![
+        ("", json!({})),
+        ("cannot", json!({"reason": "test ends"})),
+    ]);
+    go(&brain, &mut app_world(), &FakePerson::default()).await;
+    assert!(brain.texts()[1].contains("look, plan, done, ask or cannot"));
+}
+
+#[tokio::test]
+async fn the_judge_is_told_what_the_person_answered_and_what_was_done() {
+    let brain = ScriptBrain::new(vec![
+        ("ask", json!({"question": "Which note?"})),
+        plan(&[("enter 1", "1 shows")]),
+        burst_of(press(2, "One")),
+        ("done", json!({"summary": "done"})),
+    ]);
+    let person = FakePerson {
+        answer: Some("the blue one".into()),
+        ..Default::default()
+    };
+    go(&brain, &mut app_world(), &person).await;
+    let checks = brain.checks.lock().unwrap();
+    let asked = checks.last().unwrap().prompt();
+    assert!(
+        asked.contains("Asked \"Which note?\", the person said \"the blue one\""),
+        "{asked}"
+    );
+    assert!(asked.contains("<did>\npress button \"One\" -> "), "{asked}");
+}
+
+#[tokio::test]
+async fn choices_that_begin_the_same_are_told_apart() {
+    let brain = ScriptBrain::new(vec![(
+        "plan",
+        json!({"refers": [{"said": "my note", "means": "one",
+            "found": ["C:\\a long folder name\\another long folder name\\and one more\\blue.txt",
+                      "C:\\a long folder name\\another long folder name\\and one more\\red.txt"]}],
+            "subgoals": []}),
+    )]);
+    let r = go(&brain, &mut app_world(), &FakePerson::default()).await;
+    assert!(
+        r.questions[0].0.ends_with("blue.txt or red.txt?") && !r.questions[0].0.contains("folder"),
+        "{}",
+        r.questions[0].0
+    );
+}
+
+#[test]
+fn a_drag_is_checked_until_it_is_known_and_lands_where_it_was_meant() {
+    let mut m = temp_memory();
+    let person = FakePerson::default();
+    let drag = |to: Value| {
+        let mut d = json!({"do": "point", "gesture": "drag", "control": 2,
+            "expect": "changed Display", "consequence": "reversible"});
+        for (k, v) in to.as_object().unwrap() {
+            d[k] = v.clone();
+        }
+        d
+    };
+    for checks in [1, 0] {
+        let (w, brain, _) = run_one(
+            drag(json!({"to_control": 3})),
+            vec![],
+            app(),
+            &person,
+            Some(&mut m),
+        );
+        assert_eq!(w.done().len(), 1);
+        assert_eq!(w.done()[0].drop_control(), Some(3));
+        assert_eq!(brain.risks.lock().unwrap().len(), checks);
+    }
+    // To a bare spot: what is there can change, so it is never "known".
+    for _ in 0..2 {
+        let (_, brain, _) = run_one(
+            drag(json!({"to_x": 900, "to_y": 10})),
+            vec![],
+            app(),
+            &person,
+            None,
+        );
+        assert_eq!(brain.risks.lock().unwrap().len(), 1);
+    }
+    let (w, brain, _) = run_one(drag(json!({})), vec![], app(), &person, None);
+    assert!(w.done().is_empty(), "a drag to nowhere isn't done");
+    assert!(brain.texts().last().unwrap().contains("a drag needs"));
+}
+
+#[test]
+fn leaving_a_list_behind_is_not_removing_what_was_in_it() {
+    let item = |id: u32, name: &str| Control {
+        id,
+        role: "list_item".into(),
+        name: name.into(),
+        enabled: true,
+        ..Default::default()
+    };
+    // (window after, items after, cautions)
+    for (title, left, cautions) in [
+        ("Reading a mail", vec![], 0),
+        ("Inbox", vec![], 1),
+        ("Inbox (1)", vec![item(8, "First")], 1),
+    ] {
+        let mut m = temp_memory();
+        let mut v = app();
+        v.window = Some("Inbox".into());
+        v.controls.push(item(8, "First"));
+        v.controls.push(item(9, "Second"));
+        let brain = ScriptBrain::new(vec![
+            plan(&[("do it", "it is done")]),
+            burst_of(press(2, "One")),
+            ("cannot", json!({"reason": "test ends"})),
+        ]);
+        let mut w = FakeWorld::new(v, move |_, v| {
+            v.window = Some(title.into());
+            v.controls.retain(|c| c.role != "list_item");
+            v.controls.extend(left.iter().cloned());
+            Outcome::Verified {
+                how: "seen".into(),
+                changes: Changes {
+                    disappeared: vec!["list_item \"Second\"".into()],
+                    ..Default::default()
+                },
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(run_mind(
+            "do it",
+            &brain,
+            &mut w,
+            &FakePerson::default(),
+            Some(&mut m),
+            MindLimits::default(),
+            &never(),
+        ));
+        assert_eq!(m.cautions().len(), cautions, "{title}");
+    }
+}
+
+#[tokio::test]
+async fn the_mind_sees_a_picture_when_it_asks_for_one() {
+    struct Sighted(FakeWorld);
+    impl World for Sighted {
+        fn look(&mut self) -> BoxFut<'_, Result<View, String>> {
+            self.0.look()
+        }
+        fn perform<'a>(&'a mut self, a: &'a Action) -> BoxFut<'a, Performed> {
+            self.0.perform(a)
+        }
+        fn person_idle(&self) -> Duration {
+            self.0.person_idle()
+        }
+        fn picture(&mut self) -> BoxFut<'_, Option<Vec<u8>>> {
+            Box::pin(async { Some(vec![1, 2, 3]) })
+        }
+    }
+    let look = || ("look", json!({"do": "picture"}));
+    let brain = ScriptBrain::new(vec![
+        look(),
+        plan(&[("enter 1", "1 shows")]),
+        look(),
+        burst_of(press(2, "One")),
+        ("cannot", json!({"reason": "test ends"})),
+    ]);
+    let mut w = Sighted(FakeWorld::new(
+        View {
+            texts: vec!["word ".repeat(60)],
+            ..app()
+        },
+        |_, _| verified(),
+    ));
+    run_mind(
+        "do it",
+        &brain,
+        &mut w,
+        &FakePerson::default(),
+        None,
+        MindLimits::default(),
+        &never(),
+    )
+    .await;
+    let got: Vec<bool> = brain
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|t| t.image.is_some())
+        .collect();
+    assert_eq!(got, [false, true, false, true, false], "once per asking");
+}
+
+/// What one action did, and to which control, with `Name` (4) focused when
+/// `focus` says so.
+fn did(item: Value, focus: bool) -> (Vec<String>, String) {
+    let mut v = app();
+    v.controls[3].focused = focus;
+    v.controls.push(Control {
+        id: 8,
+        role: "slider".into(),
+        name: "Volume".into(),
+        value: Some("70".into()),
+        enabled: true,
+        ..Default::default()
+    });
+    let (w, brain, _) = run_one(item, vec![], v, &FakePerson::default(), None);
+    (
+        w.done().iter().map(|a| a.signature()).collect(),
+        brain.texts().pop().unwrap(),
+    )
+}
+
+#[test]
+fn an_action_with_one_possible_reading_is_taken_as_meant() {
+    let r = "reversible";
+    for (item, does) in [
+        // Typing without a field: where the cursor is.
+        (
+            json!({"do": "type_text", "text": "63", "consequence": r}),
+            "type 4 \"63\"",
+        ),
+        (
+            json!({"do": "type_text", "control": 0, "text": "63", "consequence": r}),
+            "type 4 \"63\"",
+        ),
+        // A name alone, when one control has it.
+        (
+            json!({"do": "act", "verb": "press", "name": "two", "consequence": r}),
+            "act 3 Press None",
+        ),
+        // A press at a position is a click there.
+        (
+            json!({"do": "act", "verb": "press", "control": 0, "x": 447, "y": 226, "consequence": r}),
+            "point InWindow { x: 447, y: 226 } Click",
+        ),
+        // The value expected is the value to set.
+        (
+            json!({"do": "act", "verb": "set_text", "control": 8,
+                "expect": "value Volume = 30", "consequence": r}),
+            "act 8 SetText Some(\"30\")",
+        ),
+    ] {
+        assert_eq!(did(item.clone(), true).0, [does], "{item}");
+    }
+    // Where it could mean anything, nothing is done and the mind is told.
+    for (item, says) in [
+        (
+            json!({"do": "type_text", "text": "63", "consequence": r}),
+            "press the field first",
+        ),
+        (
+            json!({"do": "act", "verb": "set_text", "control": 8,
+                "expect": "value Balance = 30", "consequence": r}),
+            "set_text needs `text`",
+        ),
+        (
+            json!({"do": "act", "verb": "press", "control": 0, "consequence": r}),
+            "a control's number",
+        ),
+    ] {
+        let (done, told) = did(item.clone(), false);
+        assert!(done.is_empty() && told.contains(says), "{item}: {told}");
+    }
+}
+
+#[tokio::test]
+async fn a_change_with_nothing_to_check_it_against_doesnt_stop_the_burst() {
+    let act = |expect: Option<&str>| {
+        let mut a = json!({"do": "act", "control": 2, "verb": "press",
+            "consequence": "reversible"});
+        if let Some(e) = expect {
+            a["expect"] = json!(e);
+        }
+        a
+    };
+    // (expectation, presses done of two). A control that isn't there can't
+    // be expected to change; text that didn't come still stops the burst.
+    for (expect, presses) in [
+        (None, 2),
+        (Some("changed Nonesuch"), 2),
+        (Some("appears Saved"), 1),
+    ] {
+        let brain = ScriptBrain::new(vec![
+            plan(&[("enter 11", "11 shows")]),
+            ("burst", json!({"actions": [act(expect), act(expect)]})),
+            ("cannot", json!({"reason": "test ends"})),
+        ]);
+        let mut w = FakeWorld::new(app(), |_, _| Outcome::Happened {
+            changes: Changes {
+                changed: vec!["Display".into()],
+                ..Default::default()
+            },
+        });
+        go(&brain, &mut w, &FakePerson::default()).await;
+        assert_eq!(w.done().len(), presses, "{expect:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_check_that_misses_by_the_letter_is_judged_by_meaning_when_claimed() {
+    for (claim, met) in [
+        ("check", true),
+        ("check", false),
+        ("done", true),
+        ("done", false),
+    ] {
+        let mut m = temp_memory();
+        let mut brain = ScriptBrain::new(vec![
+            plan_with(&[("press it", display("one"))]),
+            burst_of(press(2, "One")),
+            (claim, json!({"summary": "pressed", "why": "it shows 1"})),
+            ("done", json!({"summary": "pressed"})),
+            ("cannot", json!({"reason": "test ends"})),
+        ]);
+        brain.met = met;
+        let r = run_mind(
+            "press it",
+            &brain,
+            &mut app_world(),
+            &FakePerson::default(),
+            Some(&mut m),
+            MindLimits::default(),
+            &never(),
+        )
+        .await;
+        assert_eq!(matches!(r.end, End::Done { .. }), met, "{claim}");
+        let checks = brain.checks.lock().unwrap();
+        assert!(checks[0].step.is_some(), "the step first");
+        assert!(
+            checks[0].prompt().contains(
+                "Buddy looked whether Display holds \"one\", and found: Display holds \"1\""
+            ),
+            "{}",
+            checks[0].prompt()
+        );
+        if met {
+            // The check that missed is not learned.
+            assert_eq!(m.episodes()[0].checks, [""]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_burst_ends_when_a_window_it_wasnt_planned_for_comes_to_the_front() {
+    // (the window in front after the first press, what was expected, the
+    // actions done of two). Unknown windows (0) change nothing.
+    for (from, to, expect, n) in [
+        (1, 1, "changed Display", 2),
+        (1, 2, "changed Display", 1),
+        (1, 2, "window Other App", 2),
+        (0, 0, "changed Display", 2),
+    ] {
+        let mut first = press(2, "One");
+        first["expect"] = json!(expect);
+        let brain = ScriptBrain::new(vec![
+            plan(&[("enter 11", "11 shows")]),
+            (
+                "burst",
+                json!({"actions": [first, {"do": "keys", "keys": "enter",
+                    "consequence": "reversible"}]}),
+            ),
+            ("cannot", json!({"reason": "test ends"})),
+        ]);
+        let mut v = app();
+        v.handle = from;
+        let mut w = FakeWorld::new(v, move |_, v| {
+            v.handle = to;
+            verified()
+        });
+        go(&brain, &mut w, &FakePerson::default()).await;
+        assert_eq!(w.done().len(), n, "{from} -> {to}, {expect}");
+        let told = brain.texts().pop().unwrap();
+        assert_eq!(
+            told.contains("another window came to the front"),
+            n == 1,
+            "{told}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_done_in_a_window_that_isnt_the_tasks() {
+    // The window that came to the front is closed to Buddy: keys, presses
+    // and clicks are refused there; going elsewhere is not.
+    for (item, allowed) in [
+        (
+            json!({"do": "keys", "keys": "enter", "consequence": "reversible"}),
+            false,
+        ),
+        (
+            json!({"do": "point", "x": 5, "y": 5, "gesture": "click", "consequence": "reversible"}),
+            false,
+        ),
+        (
+            json!({"do": "switch_window", "window": "letter", "consequence": "reversible"}),
+            true,
+        ),
+    ] {
+        let brain = ScriptBrain::new(vec![
+            plan(&[("add a line", "it is there")]),
+            burst_of(item.clone()),
+            ("cannot", json!({"reason": "test ends"})),
+        ]);
+        let mut w = FakeWorld::new(
+            View {
+                private: true,
+                handle: 7,
+                window: Some("[a window that isn't part of this task]".into()),
+                windows: vec!["letter".into()],
+                ..Default::default()
+            },
+            |_, _| verified(),
+        );
+        go(&brain, &mut w, &FakePerson::default()).await;
+        assert_eq!(!w.done().is_empty(), allowed, "{item}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_used_up_free_limit_is_waited_for_and_then_said() {
+    for (times, done) in [(0, true), (2, true), (3, false)] {
+        let mut brain = ScriptBrain::new(vec![
+            plan_with(&[("enter 1", display("1"))]),
+            burst_of(press(2, "One")),
+            ("done", json!({"summary": "it shows 1"})),
+        ]);
+        brain.out_of_quota = AtomicU32::new(times);
+        let t = tokio::time::Instant::now();
+        let r = go(&brain, &mut app_world(), &FakePerson::default()).await;
+        assert_eq!(
+            matches!(r.end, End::Done { .. }),
+            done,
+            "{times}: {:?}",
+            r.end
+        );
+        let waited = t.elapsed().as_secs();
+        assert_eq!(waited, [0, 0, 90, 90][times as usize], "{times}");
+        if !done {
+            assert!(matches!(r.end, End::BrainFailed { .. }), "{:?}", r.end);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_judge_waits_for_the_free_limit_too() {
+    let brain = ScriptBrain::new(vec![
+        plan_with(&[("enter 1", display("1"))]),
+        burst_of(press(2, "One")),
+        ("done", json!({"summary": "it shows 1"})),
+    ]);
+    brain.judge_out_of_quota.store(2, Ordering::SeqCst);
+    let t = tokio::time::Instant::now();
+    let r = go(&brain, &mut app_world(), &FakePerson::default()).await;
+    assert!(matches!(r.end, End::Done { .. }), "{:?}", r.end);
+    assert_eq!(t.elapsed().as_secs(), 90);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_ends_the_wait_for_the_free_limit() {
+    let brain = ScriptBrain::new(vec![]);
+    brain.out_of_quota.store(1, Ordering::SeqCst);
+    let t = tokio::time::Instant::now();
+    let r = run_mind(
+        "enter 12",
+        &brain,
+        &mut app_world(),
+        &FakePerson::default(),
+        None,
+        MindLimits::default(),
+        &move || t.elapsed() > Duration::from_secs(3),
+    )
+    .await;
+    assert_eq!(r.end, End::Stopped);
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn text_that_stood_in_a_field_before_is_no_result() {
+    // A dialog opens with "Dear Alex" still in it from last time. (what
+    // brought it, whether the step then counts by itself)
+    let open = json!({"do": "keys", "keys": "ctrl+h", "consequence": "reversible"});
+    let typed = json!({"do": "type_text", "control": 4, "text": "Dear Alex",
+        "consequence": "reversible"});
+    for (item, role, counts) in [
+        (open.clone(), "edit", false),
+        (typed, "edit", true),
+        // Shown as content, not in a field for typing.
+        (open, "text", true),
+    ] {
+        let brain = ScriptBrain::new(vec![
+            plan_with(&[(
+                "replace Sam by Alex",
+                json!({"kind": "shown", "text": "Dear Alex"}),
+            )]),
+            burst_of(item.clone()),
+            ("cannot", json!({"reason": "test ends"})),
+        ]);
+        let role = role.to_owned();
+        let mut w = FakeWorld::new(app(), move |_, v| {
+            v.controls[3].role = role.clone();
+            v.controls[3].value = Some("Dear Alex".into());
+            verified()
+        });
+        let r = go(&brain, &mut w, &FakePerson::default()).await;
+        assert_eq!(checked(&r) == 1, counts, "{item}: {:?}", r.steps);
+    }
+}
+
+#[test]
+fn words_are_selected_and_mouse_gestures_taken_as_such() {
+    let r = "reversible";
+    let mut v = app();
+    v.controls.push(control(9, "document", "Letter"));
+    for (item, does) in [
+        (
+            json!({"do": "act", "verb": "select_text", "control": 9, "text": "Packing list", "consequence": r}),
+            Some("act 9 SelectText Some(\"Packing list\")"),
+        ),
+        // A spot inside a text is where the cursor should go.
+        (
+            json!({"do": "act", "verb": "press", "control": 9, "x": 100, "y": 310, "consequence": r}),
+            Some("point InWindow { x: 100, y: 310 } Click"),
+        ),
+        (
+            json!({"do": "act", "verb": "press", "control": 9, "gesture": "drag", "x": 100, "y": 310,
+                "to_x": 180, "to_y": 310, "consequence": r}),
+            Some("point InWindow { x: 100, y: 310 } Drag(InWindow { x: 180, y: 310 })"),
+        ),
+        // A button is pressed as a button, wherever it is said to be.
+        (
+            json!({"do": "act", "verb": "press", "control": 2, "gesture": "click", "x": 9, "y": 9, "consequence": r}),
+            Some("act 2 Press None"),
+        ),
+        (
+            json!({"do": "act", "verb": "select_text", "control": 9, "consequence": r}),
+            None,
+        ),
+    ] {
+        let (w, brain, _) = run_one(
+            item.clone(),
+            vec![],
+            v.clone(),
+            &FakePerson::default(),
+            None,
+        );
+        let done: Vec<String> = w.done().iter().map(|a| a.signature()).collect();
+        assert_eq!(done.first().map(String::as_str), does, "{item}");
+        if does.is_none() {
+            assert!(brain.texts().pop().unwrap().contains("the words to select"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_question_answered_by_looking_goes_to_the_judge() {
+    // The work of a question is looking: its check missing by the letter is
+    // no proof that nothing was done.
+    let brain = ScriptBrain::new(vec![
+        ("look", json!({"do": "run", "command": "Select-It"})),
+        plan_with(&[(
+            "say which file",
+            json!({"kind": "shown", "text": "q3-summary.txt"}),
+        )]),
+        ("done", json!({"summary": "It is q3-summary.txt."})),
+        ("cannot", json!({"reason": "test ends"})),
+    ]);
+    let mut world = CmdWorld {
+        inner: app_world(),
+        facts: facts(vec![cmdlet("Select-It", "Common", false)]),
+        preview: Vec::new(),
+        previews: Arc::default(),
+        restored: Arc::default(),
+        free: Vec::new(),
+        moved: Arc::default(),
+        reads: Arc::default(),
+    };
+    let r = run_mind(
+        "which file mentions it?",
+        &brain,
+        &mut world,
+        &FakePerson::default(),
+        None,
+        MindLimits::default(),
+        &never(),
+    )
+    .await;
+    assert!(matches!(r.end, End::Done { .. }), "{:?}", r.end);
+    let checks = brain.checks.lock().unwrap();
+    assert!(
+        checks[0].seen.iter().any(|s| s.contains("the count is 0")),
+        "{:?}",
+        checks[0].seen
+    );
 }

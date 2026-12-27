@@ -3,15 +3,19 @@
 //! is listed by hand), or a file, folder or web address with its default
 //! app.
 
+use std::path::Path;
+
 use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW, KF_FLAG_DEFAULT,
     SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
+    ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows_core::{HSTRING, PCWSTR, PWSTR};
+use windows_core::{HSTRING, Interface, PCWSTR, PWSTR};
 
 /// An app as the Start menu lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +146,29 @@ pub fn shell_open(target: &str) -> Result<(), String> {
         } else {
             Err(format!("Windows could not open it (code {})", r.0 as isize))
         }
+    })?
+}
+
+/// Makes a shortcut at `at` (a .lnk file) to `program`.
+pub fn shortcut(at: &Path, program: &Path, about: &str) -> Result<(), String> {
+    let [at, program, about] = [
+        at.display().to_string(),
+        program.display().to_string(),
+        about.to_owned(),
+    ]
+    .map(HSTRING::from);
+    on_sta(move || {
+        // SAFETY: a shell object made, used and dropped on this apartment
+        // thread; the strings outlive the calls.
+        unsafe {
+            (|| -> windows::core::Result<()> {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                link.SetPath(&program)?;
+                link.SetDescription(&about)?;
+                link.cast::<IPersistFile>()?.Save(&at, true)
+            })()
+        }
+        .map_err(|e| format!("the shortcut wasn't made: {}", e.message()))
     })?
 }
 

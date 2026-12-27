@@ -122,7 +122,7 @@ pub(crate) enum ReadBack {
     None,
     /// The control pressed on: its state (value, checked, selected, open)
     /// should change.
-    Control(crate::Element),
+    Control(Box<crate::Element>),
     /// The wheel turned: the content should move the other way.
     Scroll {
         down: i32,
@@ -370,7 +370,9 @@ impl Gesture {
                         false,
                     ),
                     marks: vec![(p, 24)],
-                    read_back: t.control(before).map_or(ReadBack::None, ReadBack::Control),
+                    read_back: t
+                        .control(before)
+                        .map_or(ReadBack::None, |c| ReadBack::Control(Box::new(c))),
                 }
             }
             Self::Hold {
@@ -391,7 +393,9 @@ impl Gesture {
                         false,
                     ),
                     marks: vec![(p, 24)],
-                    read_back: t.control(before).map_or(ReadBack::None, ReadBack::Control),
+                    read_back: t
+                        .control(before)
+                        .map_or(ReadBack::None, |c| ReadBack::Control(Box::new(c))),
                 }
             }
             Self::Hover { path, rest_ms } => {
@@ -429,7 +433,7 @@ impl Gesture {
                     // A slider's thumb, a splitter: the control dragged changes.
                     read_back: from
                         .control(before)
-                        .map_or(ReadBack::None, ReadBack::Control),
+                        .map_or(ReadBack::None, |c| ReadBack::Control(Box::new(c))),
                 }
             }
             Self::Wheel {
@@ -527,9 +531,9 @@ impl Gesture {
                     }
                 }
                 let read_back = match t {
-                    TouchGesture::Tap(x) | TouchGesture::LongPress { at: x, .. } => {
-                        x.control(before).map_or(ReadBack::None, ReadBack::Control)
-                    }
+                    TouchGesture::Tap(x) | TouchGesture::LongPress { at: x, .. } => x
+                        .control(before)
+                        .map_or(ReadBack::None, |c| ReadBack::Control(Box::new(c))),
                     _ => ReadBack::None,
                 };
                 Plan {
@@ -587,6 +591,47 @@ mod tests {
                 .unwrap_err()
                 .contains("outside the window")
         );
+    }
+
+    #[test]
+    fn a_place_told_to_the_brain_is_the_place_clicked() {
+        // Windows of several sizes and places, one on a screen to the left.
+        for window in [
+            Rect::new(0, 0, 800, 600),
+            Rect::new(100, 40, 1366, 728),
+            Rect::new(-1920, 200, 1900, 1000),
+        ] {
+            let spots = [(30, 20), (417, 333), (window.w - 25, window.h - 15)];
+            let mut o = look();
+            o.window.as_mut().unwrap().rect = window;
+            o.elements = spots
+                .iter()
+                .zip(1..)
+                .map(|(&(x, y), id)| {
+                    let mut b = el(id, Role::Button, "OK", None);
+                    b.rect = Rect::new(window.x + x - 8, window.y + y - 5, 16, 10);
+                    b
+                })
+                .collect();
+            let told = o.describe_in_window();
+            for (e, line) in o
+                .elements
+                .iter()
+                .zip(told.lines().filter(|l| l.starts_with('[')))
+            {
+                let at = line.split(" at (").nth(1).unwrap();
+                let (x, y) = at.split(')').next().unwrap().split_once(", ").unwrap();
+                let t = Target::InWindow {
+                    x: x.parse().unwrap(),
+                    y: y.parse().unwrap(),
+                };
+                let p = t.resolve(&o).unwrap().0;
+                assert!(e.rect.contains(p), "{line}: {p:?} not in {:?}", e.rect);
+            }
+            // Pixels, which would be read as thousandths, are told nowhere.
+            assert!(!told.contains("Screen ") && !told.contains(&window.w.to_string()));
+            assert!(o.describe().contains(&format!("{}x{}", window.w, window.h)));
+        }
     }
 
     #[test]

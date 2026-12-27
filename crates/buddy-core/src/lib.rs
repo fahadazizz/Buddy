@@ -9,6 +9,7 @@ pub mod geom;
 pub mod hotkey;
 pub mod resample;
 pub mod role;
+pub mod settings_file;
 pub mod supervisor;
 
 pub use config::{Config, ConfigError, LogLevel};

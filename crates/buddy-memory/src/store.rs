@@ -36,6 +36,8 @@ pub struct Memory {
     pub(crate) episodes: Vec<Episode>,
     pub(crate) permissions: Vec<Permission>,
     pub(crate) cautions: Vec<Caution>,
+    /// Presses the independent risk check found harmless: (program, action).
+    pub(crate) harmless: Vec<(String, String)>,
     /// Episodes older than this many days are dropped (§5.4).
     retention_days: u64,
     counter: u64,
@@ -82,6 +84,7 @@ impl Memory {
             skills: read(&dir.join("skills.json"))?,
             permissions: read(&dir.join("permissions.json"))?,
             cautions: read(&dir.join("cautions.json"))?,
+            harmless: read(&dir.join("harmless.json"))?,
             episodes,
             dir,
             retention_days,
@@ -170,6 +173,25 @@ impl Memory {
             at: now(),
         });
         self.save_cautions()
+    }
+
+    /// Presses found harmless before: (program, action), lower case.
+    pub fn harmless(&self) -> &[(String, String)] {
+        &self.harmless
+    }
+
+    /// Keeps a press the risk check found harmless, so it isn't checked
+    /// again. The oldest make room.
+    pub fn add_harmless(&mut self, program: &str, action: &str) -> Result<(), MemoryError> {
+        let k = (program.trim().to_lowercase(), action.trim().to_lowercase());
+        if self.harmless.contains(&k) {
+            return Ok(());
+        }
+        self.harmless.push(k);
+        if self.harmless.len() > 2000 {
+            self.harmless.remove(0);
+        }
+        write(&self.dir.join("harmless.json"), &self.harmless)
     }
 
     /// What undoes the last task (written by the mind, read by "undo that").
@@ -261,6 +283,8 @@ impl Memory {
             programs: e.programs,
             sites: e.sites,
             plan: e.plan,
+            checks: e.checks,
+            params: e.params,
             steps: e.steps,
             person: e.person,
             ending: e.ending,
@@ -501,6 +525,8 @@ impl Memory {
         self.skills.clear();
         self.permissions.clear();
         self.cautions.clear();
+        self.harmless.clear();
+        write(&self.dir.join("harmless.json"), &self.harmless)?;
         self.save_cautions()?;
         let _ = fs::remove_file(self.dir.join("last_undo.json"));
         self.save_facts()?;

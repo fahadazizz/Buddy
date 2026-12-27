@@ -1,0 +1,18 @@
+[package]
+name = "buddy-setup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# The one file people download: it holds Buddy, puts it in the Start menu and
+# takes it off again. Built by package.ps1, after Buddy itself.
+[[bin]]
+name = "BuddySetup"
+path = "src/main.rs"
+
+[dependencies]
+buddy-win = { version = "1.0.0", path = "../buddy-win" }
+
+[lints]
+workspace = true

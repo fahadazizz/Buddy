@@ -22,7 +22,7 @@ use serde::Serialize;
 use windows::Win32::UI::Accessibility::*;
 use windows::core::BSTR;
 
-use crate::uia::{MAX_VALUE_CHARS, PROPERTIES, UiNode, Uia, clip, node};
+use crate::uia::{PROPERTIES, UiNode, Uia, clip_value, node};
 use crate::worker::WorkerError;
 
 /// What to do to an element.
@@ -44,6 +44,9 @@ pub enum Verb {
     SetText(String),
     ScrollIntoView,
     Focus,
+    /// Selects (highlights) this text inside a document or field, as a
+    /// person drags over it: what is typed or formatted next applies to it.
+    SelectText(String),
 }
 
 impl Verb {
@@ -58,6 +61,7 @@ impl Verb {
             Verb::SetText(_) => "take text",
             Verb::ScrollIntoView => "be scrolled into view",
             Verb::Focus => "take the focus",
+            Verb::SelectText(_) => "have its text selected",
         }
     }
 }
@@ -70,8 +74,12 @@ pub enum Method {
     SelectionItem,
     ExpandCollapse,
     Value,
+    /// A number within a range: a slider, a spinner, a scroll bar.
+    RangeValue,
     ScrollItem,
     SetFocus,
+    /// Text selected inside a document or field.
+    TextSelection,
     /// The control's accessible default action, for controls with no
     /// specific pattern (older apps).
     DefaultAction,
@@ -119,12 +127,16 @@ pub enum Refusal {
     Gone,
     #[error("the control changed since the look: it was {was}, now it is {now}")]
     Changed { was: String, now: String },
+    #[error("that text isn't in it")]
+    NoSuchText,
     #[error("the control is disabled")]
     Disabled,
     #[error("Buddy never types into a password field")]
     Password,
     #[error("the field is read-only")]
     ReadOnly,
+    #[error("it takes a number from {min} to {max}")]
+    OutOfRange { min: String, max: String },
     #[error("this control can't {verb}")]
     Unsupported { verb: &'static str },
     #[error("the app is not responding")]
@@ -371,7 +383,10 @@ pub(crate) fn act(uia: &mut Uia, tree: u64, node: u32, verb: &Verb) -> Result<Do
     if !before.node.enabled {
         return Err(Refusal::Disabled.into());
     }
-    let (method, check) = run(uia, &e, &before, verb)?;
+    let own = crate::presence::own_call();
+    let ran = run(uia, &e, &before, verb);
+    drop(own);
+    let (method, check) = ran?;
     Ok(Done {
         method,
         check,
@@ -587,6 +602,13 @@ fn run(
             if before.node.password {
                 return Err(Refusal::Password.into());
             }
+            if let Ok(n) = text.trim().parse::<f64>()
+                && n.is_finite()
+                && !matches!(before.node.role, Role::Edit | Role::Document)
+                && let Ok(p) = pattern::<IUIAutomationRangeValuePattern>(e, UIA_RangeValuePatternId)
+            {
+                return set_number(&p, n);
+            }
             if !a.value {
                 return Err(unsupported(verb));
             }
@@ -599,7 +621,7 @@ fn run(
             if let Some(c) = call(|| unsafe { p.SetValue(&bstr) })? {
                 return Ok((Method::Value, c));
             }
-            let want = clip(text.clone(), MAX_VALUE_CHARS);
+            let want = clip_value(text.clone());
             Ok((
                 Method::Value,
                 match read_back(uia, e, |f| f.node.value.as_deref() == Some(&want)) {
@@ -629,6 +651,7 @@ fn run(
                 ),
             ))
         }
+        Verb::SelectText(text) => select_text(e, before, text),
         Verb::Focus => {
             if !before.node.focusable {
                 return Err(unsupported(verb));
@@ -658,6 +681,119 @@ fn run(
                 std::thread::sleep(POLL);
             }
         }
+    }
+}
+
+/// Selects the first place `text` appears in the control, and reads the
+/// selection back.
+fn select_text(
+    e: &IUIAutomationElement,
+    before: &Fresh,
+    text: &str,
+) -> Result<(Method, Check), ActError> {
+    if before.node.password {
+        return Err(Refusal::Password.into());
+    }
+    let p: IUIAutomationTextPattern =
+        pattern(e, UIA_TextPatternId).map_err(|_| unsupported(&Verb::SelectText(String::new())))?;
+    let wanted = BSTR::from(text);
+    // SAFETY: live calls on a live element and its text ranges.
+    let (found, again) = unsafe {
+        let all = p.DocumentRange().map_err(classify)?;
+        // A search that finds nothing answers with an empty pointer.
+        let found = all
+            .FindText(&wanted, false, true)
+            .map_err(|_| Refusal::NoSuchText)?;
+        let rest = all.Clone().map_err(classify)?;
+        let _ = rest.MoveEndpointByRange(
+            TextPatternRangeEndpoint_Start,
+            &found,
+            TextPatternRangeEndpoint_End,
+        );
+        let again = rest.FindText(&wanted, false, true).is_ok();
+        (found, again)
+    };
+    if before.node.focusable {
+        // SAFETY: live call; the selection shows and takes keys once focused.
+        call(|| unsafe { e.SetFocus() })?;
+    }
+    // SAFETY: live calls on a live range.
+    if let Some(c) = call(|| unsafe { found.Select() })? {
+        return Ok((Method::TextSelection, c));
+    }
+    // SAFETY: as above; only moves the view.
+    let _ = unsafe { found.ScrollIntoView(true) };
+    let until = Instant::now() + READ_BACK;
+    loop {
+        // SAFETY: live reads.
+        let now = unsafe { p.GetSelection().and_then(|s| s.GetElement(0)) }
+            .ok()
+            .and_then(|r| crate::uia::range_text(&r, text.chars().count() + 1));
+        if now
+            .as_deref()
+            .is_some_and(|n| n.trim().to_lowercase() == text.trim().to_lowercase())
+        {
+            return Ok((
+                Method::TextSelection,
+                Check::Confirmed(if again {
+                    "selected the first place it appears (there are more)".into()
+                } else {
+                    "selected".into()
+                }),
+            ));
+        }
+        if Instant::now() >= until {
+            return Ok((
+                Method::TextSelection,
+                Check::NotConfirmed(format!("selected {:?}", now.unwrap_or_default())),
+            ));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Sets a ranged control to a number, and reads it back: the control may
+/// keep to its own steps, so what it then holds is said.
+fn set_number(p: &IUIAutomationRangeValuePattern, n: f64) -> Result<(Method, Check), ActError> {
+    // SAFETY: live pattern call.
+    if unsafe { p.CurrentIsReadOnly() }.is_ok_and(|r| r.as_bool()) {
+        return Err(Refusal::ReadOnly.into());
+    }
+    // SAFETY: live pattern calls.
+    let range = unsafe { (p.CurrentMinimum(), p.CurrentMaximum()) };
+    if let (Ok(min), Ok(max)) = range
+        && max > min
+        && !(min..=max).contains(&n)
+    {
+        return Err(Refusal::OutOfRange {
+            min: min.to_string(),
+            max: max.to_string(),
+        }
+        .into());
+    }
+    // SAFETY: live pattern call.
+    if let Some(c) = call(|| unsafe { p.SetValue(n) })? {
+        return Ok((Method::RangeValue, c));
+    }
+    let until = Instant::now() + READ_BACK;
+    loop {
+        // SAFETY: live pattern call.
+        let Ok(now) = (unsafe { p.CurrentValue() }) else {
+            return Ok((Method::RangeValue, gone_after()));
+        };
+        if (now - n).abs() < 1e-6 * n.abs().max(1.0) {
+            return Ok((
+                Method::RangeValue,
+                Check::Confirmed("reads back as set".into()),
+            ));
+        }
+        if Instant::now() >= until {
+            return Ok((
+                Method::RangeValue,
+                Check::NotConfirmed(format!("it holds {now}")),
+            ));
+        }
+        std::thread::sleep(POLL);
     }
 }
 
@@ -692,6 +828,7 @@ pub(crate) fn bring_to_front(uia: &Uia, window: crate::display::Handle) -> Resul
             let _ = ShowWindow(h, SW_RESTORE);
         }
         let e = uia.automation.ElementFromHandle(h).map_err(classify)?;
+        let _own = crate::presence::own_call();
         e.SetFocus().map_err(classify)?;
     }
     let until = Instant::now() + READ_BACK;

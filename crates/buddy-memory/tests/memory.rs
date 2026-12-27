@@ -25,6 +25,8 @@ fn episode(m: &mut Memory, goal: &str, ending: Ending) -> String {
         programs: vec!["notepad.exe".into()],
         sites: vec![],
         plan: vec!["open the file".into()],
+        checks: vec![],
+        params: vec![],
         steps: vec![],
         person: vec![],
         ending,
@@ -56,6 +58,7 @@ fn skill(ep: &str, instance: &str) -> NewSkill {
             subgoal: "save it".into(),
             success: "the title shows the name".into(),
             hints: vec!["keys ctrl+s".into()],
+            check: None,
         }],
         episode: ep.into(),
         instance: vec![instance.into()],
@@ -226,6 +229,7 @@ fn a_success_with_refined_steps_makes_a_new_version() {
         subgoal: "save it".into(),
         success: "title shows the name".into(),
         hints: vec!["menu File > Save".into()],
+        check: None,
     }];
     m.record_use(
         &id,
@@ -265,6 +269,24 @@ fn program_knowledge_is_recalled_only_when_that_program_is_in_the_task() {
         1,
         "named in the goal"
     );
+}
+
+#[test]
+fn a_skill_is_found_by_what_it_is_for_whatever_is_in_front() {
+    let mut m = Memory::open(dir(), 30).unwrap();
+    let e = episode(&mut m, "rename a.txt to b.txt", Ending::Verified);
+    let mut s = skill(&e, "a.txt");
+    s.name = "rename a file".into();
+    s.serves = "give a file in a folder another name".into();
+    s.programs = vec!["explorer.exe".into()];
+    m.add_skill(s).unwrap();
+    // The program isn't in front, and nobody names it when asking.
+    let found = |goal| recall(&m, goal, &["brave.exe"]).skills.len();
+    assert_eq!(
+        found("rename todo.txt to todo-old.txt in my files folder"),
+        1
+    );
+    assert_eq!(found("what does this page say about the weather"), 0);
 }
 
 #[test]

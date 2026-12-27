@@ -34,6 +34,24 @@ pub async fn post_json(
     body: String,
     within: Duration,
 ) -> Result<Answer, HttpError> {
+    request(url, headers, Some(body), within).await
+}
+
+/// GETs `url` with `headers`, under the same rules as [`post_json`].
+pub async fn get(
+    url: &str,
+    headers: &[(&str, &str)],
+    within: Duration,
+) -> Result<Answer, HttpError> {
+    request(url, headers, None, within).await
+}
+
+async fn request(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<String>,
+    within: Duration,
+) -> Result<Answer, HttpError> {
     let url = HSTRING::from(url);
     let headers: Vec<(HSTRING, HSTRING)> = headers
         .iter()
@@ -43,7 +61,7 @@ pub async fn post_json(
     std::thread::Builder::new()
         .name("http".into())
         .spawn(move || {
-            let _ = tx.send(send(&url, &headers, &body));
+            let _ = tx.send(send(&url, &headers, body.as_deref()));
         })
         .map_err(|e| HttpError::Failed(e.to_string()))?;
     match tokio::time::timeout(within, rx).await {
@@ -57,22 +75,28 @@ pub async fn post_json(
 fn send(
     url: &HSTRING,
     headers: &[(HSTRING, HSTRING)],
-    body: &str,
+    body: Option<&str>,
 ) -> windows::core::Result<Answer> {
     let _mta = Mta::enter()?;
     let client = HttpClient::new()?;
-    let request = HttpRequestMessage::Create(&HttpMethod::Post()?, &Uri::CreateUri(url)?)?;
+    let method = match body {
+        Some(_) => HttpMethod::Post()?,
+        None => HttpMethod::Get()?,
+    };
+    let request = HttpRequestMessage::Create(&method, &Uri::CreateUri(url)?)?;
     let sent = request.Headers()?;
     for (k, v) in headers {
         sent.TryAppendWithoutValidation(k, v)?;
     }
-    request.SetContent(
-        &HttpStringContent::CreateFromStringWithEncodingAndMediaType(
-            &HSTRING::from(body),
-            UnicodeEncoding::Utf8,
-            &HSTRING::from("application/json"),
-        )?,
-    )?;
+    if let Some(body) = body {
+        request.SetContent(
+            &HttpStringContent::CreateFromStringWithEncodingAndMediaType(
+                &HSTRING::from(body),
+                UnicodeEncoding::Utf8,
+                &HSTRING::from("application/json"),
+            )?,
+        )?;
+    }
     let response = client.SendRequestAsync(&request)?.join()?;
     let status = response.StatusCode()?.0 as u16;
     let body = response

@@ -3,7 +3,7 @@
 //! hand: cargo test -p buddy-task --test live_cost -- --ignored --nocapture
 
 use buddy_task::action;
-use buddy_task::brain::SYSTEM;
+use buddy_task::mind::{MIND_SYSTEM as SYSTEM, work_tools};
 
 #[tokio::test]
 #[ignore = "real Gemini (free tier)"]
@@ -12,18 +12,18 @@ async fn where_a_steps_tokens_go() {
         .unwrap()
         .expect("a stored key");
     let usage = std::env::temp_dir().join("buddy-live-cost-usage.json");
-    let tools = action::upper_case_types(action::declarations());
+    let tools = action::upper_case_types(work_tools());
     let tiny = "Goal (from the person): nothing.\n<screen>\nNo active window\n</screen>\nCall cannot with reason \"test\".";
     let cases: Vec<(&str, &str, Vec<serde_json::Value>)> = vec![
         (
             "bare: one-line instructions, one tool",
             "Call the tool you are asked to.",
-            vec![tools[10].clone()],
+            vec![tools.last().unwrap().clone()],
         ),
         (
             "Buddy's instructions, one tool",
             SYSTEM,
-            vec![tools[10].clone()],
+            vec![tools.last().unwrap().clone()],
         ),
         (
             "one-line instructions, all tools",

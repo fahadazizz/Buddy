@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -110,6 +110,7 @@ dependencies = [
  "buddy-memory",
  "buddy-see",
  "buddy-task",
+ "buddy-ui",
  "buddy-voice",
  "buddy-win",
  "clap",
@@ -124,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -136,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-memory"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -145,14 +146,14 @@ dependencies = [
 
 [[package]]
 name = "buddy-pixels"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "image",
 ]
 
 [[package]]
 name = "buddy-see"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "buddy-core",
  "buddy-win",
@@ -166,8 +167,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "buddy-setup"
+version = "1.0.0"
+dependencies = [
+ "buddy-win",
+]
+
+[[package]]
 name = "buddy-task"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "buddy-core",
@@ -184,8 +192,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "buddy-ui"
+version = "1.0.0"
+dependencies = [
+ "buddy-core",
+ "buddy-win",
+ "image",
+ "tracing",
+]
+
+[[package]]
 name = "buddy-voice"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "futures-util",
@@ -199,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-win"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "buddy-core",
  "buddy-pixels",
@@ -211,6 +229,7 @@ dependencies = [
  "tracing",
  "windows",
  "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]

@@ -9,12 +9,32 @@ use buddy_win::secret;
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum Service {
     Gemini,
+    Openrouter,
+    Openai,
+    Groq,
+    Nvidia,
+    /// The service at `[brain] custom_url`.
+    Custom,
 }
 
 impl Service {
-    fn id(self) -> &'static str {
+    pub const ALL: [Self; 6] = [
+        Self::Gemini,
+        Self::Openrouter,
+        Self::Openai,
+        Self::Groq,
+        Self::Nvidia,
+        Self::Custom,
+    ];
+
+    pub fn id(self) -> &'static str {
         match self {
             Self::Gemini => "gemini",
+            Self::Nvidia => "nvidia",
+            Self::Openrouter => "openrouter",
+            Self::Openai => "openai",
+            Self::Groq => "groq",
+            Self::Custom => "custom",
         }
     }
 }
@@ -45,8 +65,12 @@ pub fn key_set(service: Service) -> ExitCode {
     match secret::store(id, &key) {
         Ok(()) => {
             println!(
-                "Stored in Windows Credential Manager as Buddy/{id} ({} characters). Check it with: buddy voice probe",
-                key.expose().chars().count()
+                "Stored in Windows Credential Manager as Buddy/{id} ({} characters).{}",
+                key.expose().chars().count(),
+                match service {
+                    Service::Gemini => " Check it with: buddy voice probe",
+                    _ => "",
+                }
             );
             ExitCode::SUCCESS
         }
@@ -85,10 +109,15 @@ pub fn key_delete(service: Service) -> ExitCode {
 
 /// The stored Gemini key, or why there is none (printed).
 pub fn stored_key() -> Option<secret::Secret> {
-    match secret::load("gemini") {
+    key_of("gemini")
+}
+
+/// The stored key of the service `id`, or why there is none (printed).
+pub fn key_of(id: &str) -> Option<secret::Secret> {
+    match secret::load(id) {
         Ok(Some(k)) => Some(k),
         Ok(None) => {
-            eprintln!("buddy: no Gemini key is stored. Add one with: buddy key set gemini");
+            eprintln!("buddy: no {id} key is stored. Add one with: buddy key set {id}");
             None
         }
         Err(e) => {
@@ -99,12 +128,15 @@ pub fn stored_key() -> Option<secret::Secret> {
 }
 
 pub fn key_and_runtime() -> Option<(secret::Secret, tokio::runtime::Runtime)> {
-    let key = stored_key()?;
+    Some((key_of("gemini")?, one_thread()?))
+}
+
+pub fn one_thread() -> Option<tokio::runtime::Runtime> {
     match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
-        Ok(rt) => Some((key, rt)),
+        Ok(rt) => Some(rt),
         Err(e) => {
             eprintln!("buddy: {e}");
             None

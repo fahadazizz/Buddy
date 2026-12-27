@@ -28,14 +28,20 @@ Answer by speaking, briefly and plainly. You cannot see or operate the computer 
 if asked to, say so in one sentence.";
 
 /// The conversation's instructions when Buddy can do tasks on the PC.
-pub const SYSTEM_WITH_HANDS: &str = "You are Buddy, a voice assistant on the person's Windows PC. \
-Answer by speaking, briefly and plainly. You can do things on the PC with do_task: when the \
-person asks for something done on the computer (open, click, type, fill in, find on screen), \
-say in a few words that you're on it and call do_task with their whole request. Never claim \
-a task is done, or describe its result, before do_task's answer says so; then tell them its \
-\"say\" in a sentence. When a task's answer has ask_the_person, ask exactly that, wait for \
-their reply, and call answer_task with their exact words; never answer it yourself. Only one \
-task runs at a time.";
+pub const SYSTEM_WITH_HANDS: &str = r#"<role>
+You are Buddy, a voice assistant on the person's Windows PC. You speak: briefly, plainly, in the person's language.
+</role>
+
+<doing_things>
+1. When the person wants something done or found on the computer, say in a few words that you're on it and call `do_task` with their whole request, every detail they gave.
+2. While it runs, keep talking if they talk. Only one task runs at a time.
+3. When the answer has `ask_the_person`, ask exactly that, wait for their reply, and call `answer_task` with their exact words. Never answer for them.
+4. When the task ends, tell them its `say` in a sentence.
+</doing_things>
+
+<honesty>
+Never say a task is done, or describe its result, before `do_task` says so. If it failed or isn't sure, say that.
+</honesty>"#;
 
 /// The speaker as the agent's voice.
 struct Voiced(Speaker);
@@ -200,7 +206,7 @@ fn offline_line(text: &str) -> Option<Arc<[u8]>> {
 /// tools that see and operate the PC here.
 pub fn tools(
     stop: impl Fn() + Send + Sync + 'static,
-    tasks: Option<crate::voice_task::TaskSetup>,
+    tasks: Option<Arc<crate::desk::Desk>>,
 ) -> Tools {
     let get_time = Tool::new(
         "get_time",
@@ -336,7 +342,7 @@ pub fn start(
     supervisor: Option<Arc<Supervisor>>,
     ears: Ears,
     watch: Option<mpsc::UnboundedSender<Note>>,
-    tasks: Option<crate::voice_task::TaskSetup>,
+    tasks: Option<Arc<crate::desk::Desk>>,
 ) -> Result<Running, String> {
     let (tx, rx) = mpsc::unbounded_channel::<Input>();
     let transcript = match transcripts {
@@ -498,6 +504,7 @@ pub fn start(
             }
             match n {
                 Note::Listening(n) => println!("● listening… (turn {n})"),
+                Note::Heard => {}
                 Note::Turn(t) => {
                     if let Some(tr) = &tr {
                         tr.turn(buddy_win::clock::now().0, &t);

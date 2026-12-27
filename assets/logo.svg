@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Buddy">
+  <!-- The hand that points, with its arm around you. Buddy draws itself from
+       this file (crates/buddy-ui/src/logo.rs): keep to one path of absolute
+       M, C and Z, one circle, and two gradients in the picture's own units. -->
+  <defs>
+    <linearGradient id="hand" gradientUnits="userSpaceOnUse" x1="50" y1="12" x2="14" y2="52">
+      <stop offset="0" stop-color="#4fd8ff"/>
+      <stop offset="0.45" stop-color="#5b7cff"/>
+      <stop offset="1" stop-color="#b45cff"/>
+    </linearGradient>
+    <linearGradient id="heart" gradientUnits="userSpaceOnUse" x1="35" y1="34" x2="52" y2="53">
+      <stop offset="0" stop-color="#ffd76a"/>
+      <stop offset="1" stop-color="#ff7d5c"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#hand)" d="M 13.5 5.6 C 26 8.6 46.3 13.3 55.3 17.7 C 57.5 18.7 58.3 21.4 57.3 23.5 C 56.3 25.6 53.7 26.5 51.6 25.5 C 44.1 21.8 35.1 23.3 29.2 29.2 C 23.3 35.1 21.8 44.1 25.5 51.6 C 26.5 53.7 25.6 56.3 23.5 57.3 C 21.4 58.3 18.7 57.5 17.7 55.3 C 13.3 46.3 8.6 26 5.6 13.5 C 4.4 8.4 8.4 4.4 13.5 5.6 Z"/>
+  <circle fill="url(#heart)" cx="43" cy="43" r="12.5"/>
+</svg>

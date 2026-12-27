@@ -33,6 +33,42 @@ pub struct RealWorld {
     /// start) is said at the next look. None after `open`, which opens
     /// windows on purpose.
     after_action: Option<(HashSet<isize>, String)>,
+    zone: Zone,
+}
+
+/// Which windows are this task's. Any other is the person's own business:
+/// Buddy tells the brain only that a program has one, and neither reads it
+/// nor acts in it, even when it comes to the front by itself (seen live: a
+/// closed Notepad left another program in front, and the Enter meant for
+/// the letter was pressed there).
+#[derive(Debug, Clone, Default)]
+struct Zone {
+    /// The windows open when the task began (None before the first look).
+    at_start: Option<HashSet<isize>>,
+    /// The window the person was in when they asked, and those Buddy went to
+    /// on purpose since.
+    used: HashSet<isize>,
+    /// Never, whatever the task (see `RealWorld::keep_out`).
+    off_limits: HashSet<isize>,
+}
+
+impl Zone {
+    /// The task's: the one it began in, one it went to, one that opened
+    /// since, or one the goal names.
+    fn has(&self, handle: isize, title: &str, goal: &str) -> bool {
+        !self.off_limits.contains(&handle)
+            && (self.used.contains(&handle)
+                || self.at_start.as_ref().is_some_and(|s| !s.contains(&handle))
+                || names_window(goal, title))
+    }
+
+    /// The first look: every window open now, and the one in front.
+    fn begin(&mut self, open: impl Iterator<Item = isize>, front: Option<isize>) {
+        if self.at_start.is_none() {
+            self.at_start = Some(open.chain(front).collect());
+            self.used.extend(front);
+        }
+    }
 }
 
 impl std::fmt::Debug for RealWorld {
@@ -56,7 +92,36 @@ impl RealWorld {
             apps: None,
             goal: String::new(),
             after_action: None,
+            zone: Zone::default(),
         }
+    }
+
+    /// Windows Buddy must leave alone in this task, whatever it asks: not
+    /// read, not listed, not switched to (the person's own, while the
+    /// benchmark runs beside them).
+    pub fn keep_out(&mut self, windows: impl IntoIterator<Item = isize>) {
+        self.zone.off_limits.extend(windows);
+    }
+
+    /// Never Buddy's to read: private, or kept out of this task.
+    fn closed(&self, w: &buddy_win::WindowInfo) -> bool {
+        self.eyes.is_private(w) || self.zone.off_limits.contains(&w.handle.0)
+    }
+
+    fn ours(&self, w: &buddy_win::WindowInfo) -> bool {
+        self.zone.has(w.handle.0, &w.title, &self.goal)
+    }
+
+    /// What each window is called to the brain: its title when it is the
+    /// task's, else its program alone, numbered when there are several.
+    fn labels(&self, windows: &[buddy_win::WindowInfo]) -> Vec<String> {
+        labels_of(
+            windows
+                .iter()
+                .map(|w| (w.handle.0, w.process.as_deref().unwrap_or(""), &*w.title)),
+            &self.zone,
+            &self.goal,
+        )
     }
 
     /// Windows of programs other than `program` (the one acted in) that are
@@ -75,7 +140,7 @@ impl RealWorld {
             })
             .map(|w| {
                 let program = w.process.clone().unwrap_or_else(|| "a program".into());
-                if self.eyes.is_private(&w) {
+                if self.closed(&w) {
                     format!("a private window of {program}")
                 } else {
                     format!("{program} \"{}\"", w.title)
@@ -94,12 +159,36 @@ impl RealWorld {
         buddy_win::display::app_windows()
             .into_iter()
             .filter(|w| front.is_none_or(|f| f.handle != w.handle))
-            .filter(|w| !self.eyes.is_private(w) && !w.minimized)
+            .filter(|w| !self.closed(w) && !w.minimized)
             .collect()
     }
 }
 
-fn view_of(obs: &Observation, others: &[buddy_win::WindowInfo], images: bool) -> View {
+fn labels_of<'a>(
+    windows: impl Iterator<Item = (isize, &'a str, &'a str)>,
+    zone: &Zone,
+    goal: &str,
+) -> Vec<String> {
+    let mut count: std::collections::HashMap<String, u32> = Default::default();
+    windows
+        .map(|(handle, program, title)| {
+            let program = program.to_lowercase();
+            if zone.has(handle, title, goal) {
+                return title.to_owned();
+            }
+            let program = if program.is_empty() {
+                "a program".to_owned()
+            } else {
+                program
+            };
+            let n = count.entry(program.clone()).or_default();
+            *n += 1;
+            format!("another window of {program} ({n})")
+        })
+        .collect()
+}
+
+fn view_of(obs: &Observation, others: Vec<String>, images: bool) -> View {
     let mut texts: Vec<String> = Vec::new();
     texts.extend(obs.app_texts.iter().map(|t| t.text.clone()));
     texts.extend(obs.ocr_texts.iter().map(|t| t.text.clone()));
@@ -126,18 +215,113 @@ fn view_of(obs: &Observation, others: &[buddy_win::WindowInfo], images: bool) ->
         None
     };
     View {
-        text: obs.describe(),
+        text: obs.describe_in_window(),
         image,
+        handle: obs.window.as_ref().map_or(0, |w| w.handle.0),
         window: obs.window.as_ref().map(|w| w.title.clone()),
         app: obs.window.as_ref().and_then(|w| w.process.clone()),
+        site: site_of(obs).filter(|_| !obs.private),
         window_class: obs.window.as_ref().map(|w| w.class.clone()),
         controls,
         texts,
-        windows: others.iter().map(|w| w.title.clone()).collect(),
+        windows: others,
+        open_titles: Vec::new(),
         private: obs.private,
         not_responding: obs.not_responding,
         notes: file_name_note(obs).into_iter().collect(),
     }
+}
+
+/// The site an address names: "en.wikipedia.org" of
+/// "https://en.wikipedia.org/wiki/Moon". None for anything that isn't an
+/// address (a search, a file, plain words).
+fn site_in(address: &str) -> Option<String> {
+    let a = address.trim();
+    if a.is_empty() || a.contains(char::is_whitespace) || a.contains('\\') || a.contains('@') {
+        return None;
+    }
+    let rest = match a.split_once("://") {
+        Some(("http" | "https", r)) => r,
+        Some(_) => return None,
+        None => a,
+    };
+    let host = rest.split(['/', '?', '#', ':']).next()?.to_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let ending = host.rsplit_once('.')?.1;
+    let ok = ending.len() >= 2
+        && ending.chars().all(|c| c.is_ascii_alphabetic())
+        && host
+            .split('.')
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '-'));
+    ok.then(|| host.to_owned())
+}
+
+/// The site a browser window shows, from its address box: the first edit
+/// box of a browser's window that holds an address.
+fn site_of(obs: &Observation) -> Option<String> {
+    let class = &obs.window.as_ref()?.class;
+    if !(class.starts_with("Chrome_WidgetWin") || class.starts_with("MozillaWindowClass")) {
+        return None;
+    }
+    obs.elements
+        .iter()
+        .find(|e| e.role.as_str() == "edit")
+        .and_then(|e| site_in(e.value.as_deref()?))
+}
+
+/// What a window that isn't the task's is called where a title would stand.
+const NOT_OURS: &str = "[a window that isn't part of this task]";
+
+/// The look when a window that isn't the task's is in front: that it is, and
+/// what to do about it, nothing it shows.
+fn not_ours(
+    front: &buddy_win::WindowInfo,
+    windows: Vec<String>,
+    others: &[buddy_win::WindowInfo],
+) -> View {
+    let program = front.process.clone().unwrap_or_else(|| "a program".into());
+    View {
+        text: format!(
+            "A window of {program} is in front. It was open before this task and isn't part of \
+             it, so Buddy doesn't read it or act in it. Work with the window you need: \
+             switch_window to it, `open` it, or `run` a command."
+        ),
+        handle: front.handle.0,
+        window: Some(NOT_OURS.to_owned()),
+        app: Some(program),
+        windows,
+        open_titles: others.iter().map(|w| w.title.clone()).collect(),
+        private: true,
+        ..View::default()
+    }
+}
+
+/// An outcome that says another window came to the front, without saying
+/// which: its title is the person's own.
+fn withhold(mut p: Performed, title: &str, program: &str) -> Performed {
+    let instead = format!("now in front: a window of {program} that isn't part of this task");
+    if let Outcome::Verified { changes, .. }
+    | Outcome::Happened { changes }
+    | Outcome::Unexpected { changes, .. }
+    | Outcome::Interrupted { changes, .. }
+    | Outcome::Stopped { changes }
+    | Outcome::StoppedResponding { changes } = &mut p.outcome
+        && changes.window.is_some()
+    {
+        changes.window = Some(instead);
+    }
+    if !title.trim().is_empty() {
+        // As written in a summary, quotes and backslashes escaped, or plain.
+        let quoted = format!("{title:?}");
+        p.summary = p
+            .summary
+            .replace(quoted.trim_matches('"'), NOT_OURS)
+            .replace(title, NOT_OURS);
+        if let Outcome::Verified { how, .. } = &mut p.outcome {
+            *how = how.replace(title, NOT_OURS);
+        }
+    }
+    p
 }
 
 /// Where files are listed (Explorer, a file dialog) and Windows hides known
@@ -222,6 +406,9 @@ fn ch(c: &Changes) -> String {
     }
     if let Some(f) = &c.focus {
         parts.push(format!("focus now {f}"));
+    }
+    if let Some(k) = &c.caret {
+        parts.push(k.clone());
     }
     if !c.text_appeared.is_empty() {
         parts.push(format!("text appeared: {}", c.text_appeared.join(" | ")));
@@ -349,7 +536,32 @@ impl World for RealWorld {
                 .as_ref()
                 .map(|w| buddy_win::display::window_info(w.handle));
             let others = self.others(front.as_ref());
-            let mut v = view_of(&obs, &others, self.images);
+            self.zone.begin(
+                buddy_win::display::app_windows().iter().map(|w| w.handle.0),
+                front.as_ref().map(|f| f.handle.0),
+            );
+            // Another window than the task's in front: not read, not kept.
+            if let Some(f) = front
+                .as_ref()
+                .filter(|f| !self.eyes.is_private(f) && !self.ours(f))
+            {
+                let v = not_ours(f, self.labels(&others), &others);
+                self.last = Some(Observation {
+                    private: true,
+                    elements: Vec::new(),
+                    app_texts: Vec::new(),
+                    ocr_texts: Vec::new(),
+                    window: obs.window.clone().map(|mut w| {
+                        w.title = NOT_OURS.to_owned();
+                        w
+                    }),
+                    ..obs
+                });
+                self.after_action = None;
+                return Ok(v);
+            }
+            let mut v = view_of(&obs, self.labels(&others), self.images);
+            v.open_titles = others.iter().map(|w| w.title.clone()).collect();
             if let Some((had, program)) = self.after_action.take() {
                 let opened = self.opened_elsewhere(&had, &program);
                 if !opened.is_empty() {
@@ -441,8 +653,25 @@ impl World for RealWorld {
                 .iter()
                 .map(|w| w.handle.0)
                 .collect();
+            let was = before.window.as_ref().map(|w| w.handle.0);
             let mut p = self.perform_on(&before, action).await;
             self.last = Some(before);
+            if let Some(f) = buddy_win::display::foreground_window()
+                && Some(f.handle.0) != was
+                && !self.eyes.is_private(&f)
+            {
+                // Going somewhere is what these two do: the window is the
+                // task's now. Any other action that leaves the person's own
+                // window in front hasn't asked for it.
+                let went = matches!(action, Action::Open { .. } | Action::Switch { .. })
+                    && !matches!(p.outcome, Outcome::Refused { .. });
+                if went {
+                    self.zone.used.insert(f.handle.0);
+                }
+                if !self.ours(&f) {
+                    p = withhold(p, &f.title, f.process.as_deref().unwrap_or("a program"));
+                }
+            }
             if opens {
                 self.after_action = None;
                 return p;
@@ -472,6 +701,30 @@ impl World for RealWorld {
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()))
         })
+    }
+
+    fn read_only<'a>(&'a mut self, cmd: &'a str) -> BoxFut<'a, Result<String, String>> {
+        let cmd = cmd.to_owned();
+        Box::pin(async move {
+            let r = tokio::task::spawn_blocking(move || {
+                crate::command::read(&cmd, Duration::from_secs(30))
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))?;
+            if r.timed_out {
+                return Err("it took longer than 30 seconds".into());
+            }
+            Ok(r.output)
+        })
+    }
+
+    fn picture(&mut self) -> BoxFut<'_, Option<Vec<u8>>> {
+        let png = self
+            .last
+            .as_ref()
+            .filter(|o| !o.private)
+            .and_then(window_image);
+        Box::pin(async move { png })
     }
 
     fn command_preview<'a>(&'a mut self, cmd: &'a str) -> BoxFut<'a, Result<Vec<String>, String>> {
@@ -512,12 +765,53 @@ impl World for RealWorld {
         })
     }
 
+    fn exists<'a>(&'a mut self, path: &'a str) -> BoxFut<'a, bool> {
+        let p = std::path::PathBuf::from(path);
+        // Only a full path can be known not to exist.
+        Box::pin(async move { !p.is_absolute() || p.exists() })
+    }
+
+    fn move_back<'a>(&'a mut self, from: &'a str, to: &'a str) -> BoxFut<'a, Result<(), String>> {
+        let (f, t) = (from.to_owned(), to.to_owned());
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || crate::command::move_path(&f, &t))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        })
+    }
+
+    fn put_away<'a>(&'a mut self, path: &'a str) -> BoxFut<'a, Result<String, String>> {
+        let p = path.to_owned();
+        Box::pin(async move {
+            let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+                return Err("%LOCALAPPDATA% is not set".into());
+            };
+            let dir = std::path::PathBuf::from(base)
+                .join("Buddy")
+                .join("undo")
+                .join(buddy_memory::now().to_string());
+            tokio::task::spawn_blocking(move || crate::command::put_away(&p, &dir))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        })
+    }
+
     fn person_idle(&self) -> Duration {
         let _ = buddy_win::presence::start();
         buddy_win::presence::idle()
     }
 
     fn needs_yes(&mut self, action: &Action) -> Option<String> {
+        if let Action::Switch { window } = action {
+            let front = buddy_win::display::foreground_window();
+            let w = self.pick(window, front.as_ref())?;
+            return (!self.ours(&w)).then(|| {
+                format!(
+                    "Look in another window of {}, which was open before and isn't part of this task",
+                    w.process.as_deref().unwrap_or("a program")
+                )
+            });
+        }
         let Action::Open { what } = action else {
             return None;
         };
@@ -724,6 +1018,9 @@ impl RealWorld {
                     Verb::Focus => buddy_win::Verb::Focus,
                     Verb::ScrollIntoView => buddy_win::Verb::ScrollIntoView,
                     Verb::SetText => buddy_win::Verb::SetText(text.clone().unwrap_or_default()),
+                    Verb::SelectText => {
+                        buddy_win::Verb::SelectText(text.clone().unwrap_or_default())
+                    }
                 };
                 echo_only(action, h.act(before, *control, verb, e(expect), halt).await)
             }
@@ -770,25 +1067,40 @@ impl RealWorld {
             Action::Point {
                 at,
                 gesture,
+                held,
                 expect,
             } => {
-                let target = match at {
+                let held = *held;
+                let place = |s: &Spot| match s {
                     Spot::Control(c) => Target::Element(*c),
                     Spot::InWindow { x, y } => Target::InWindow { x: *x, y: *y },
                 };
+                let target = place(at);
                 let g = match gesture {
-                    Gesture::Click => G::click(target),
+                    Gesture::Click => G::Click {
+                        at: target,
+                        button: Button::Left,
+                        count: 1,
+                        keys: held,
+                    },
                     Gesture::DoubleClick => G::Click {
                         at: target,
                         button: Button::Left,
                         count: 2,
-                        keys: buddy_core::Modifiers::NONE,
+                        keys: held,
                     },
                     Gesture::RightClick => G::Click {
                         at: target,
                         button: Button::Right,
                         count: 1,
-                        keys: buddy_core::Modifiers::NONE,
+                        keys: held,
+                    },
+                    Gesture::Drag(to) => G::Drag {
+                        from: target,
+                        to: place(to),
+                        button: Button::Left,
+                        keys: held,
+                        dwell_ms: 150,
                     },
                     Gesture::Hover => G::Hover {
                         path: vec![target],
@@ -955,18 +1267,22 @@ impl RealWorld {
             .window
             .as_ref()
             .map(|w| buddy_win::display::window_info(w.handle));
-        let all = self.others(front.as_ref());
-        let pick = all
-            .iter()
-            .find(|w| w.title.eq_ignore_ascii_case(wanted.trim()))
-            .or_else(|| all.iter().find(|w| has_phrase(&w.title, wanted)))
-            .or_else(|| {
-                let l = wanted.to_lowercase();
-                all.iter().find(|w| w.title.to_lowercase().contains(&l))
-            });
-        let Some(w) = pick else {
+        let Some(w) = self.pick(wanted, front.as_ref()) else {
             return refused(format!("no open window is called \"{wanted}\""));
         };
+        // Asked for by name (and allowed, when it wasn't the task's).
+        self.zone.used.insert(w.handle.0);
+        // The window in front needs no switching to.
+        if let Some(f) = front.as_ref().filter(|f| f.handle == w.handle) {
+            let o = Outcome::Verified {
+                how: format!("\"{}\" is in front already", f.title),
+                changes: Changes::default(),
+            };
+            return Performed {
+                summary: outcome_line(&o),
+                outcome: o,
+            };
+        }
         if let Err(e) = self.eyes.bring_to_front(w.handle).await {
             return refused(format!(
                 "Windows would not bring \"{}\" to the front: {e}",
@@ -992,6 +1308,48 @@ impl RealWorld {
             summary: outcome_line(&o),
             outcome: o,
         }
+    }
+
+    /// The open window the brain calls `wanted`: by the name it was given for
+    /// it, else by title, the one in front included. Never one closed to it.
+    fn pick(
+        &self,
+        wanted: &str,
+        front: Option<&buddy_win::WindowInfo>,
+    ) -> Option<buddy_win::WindowInfo> {
+        let wanted = wanted.trim();
+        let others = self.others(front);
+        let labels = self.labels(&others);
+        let front = front.filter(|f| !self.closed(f));
+        let front_label = front.map(|f| self.labels(std::slice::from_ref(f)).remove(0));
+        // A label for a window that isn't the task's says only its program:
+        // the same words may mean the one in front and another. The one
+        // listed as another window is meant.
+        let named = others
+            .iter()
+            .zip(&labels)
+            .find(|(_, l)| l.eq_ignore_ascii_case(wanted))
+            .map(|(w, _)| w)
+            .or(front.filter(|_| {
+                front_label
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case(wanted))
+            }));
+        let all: Vec<&buddy_win::WindowInfo> = front.into_iter().chain(&others).collect();
+        named
+            .or_else(|| {
+                all.iter()
+                    .copied()
+                    .find(|w| w.title.eq_ignore_ascii_case(wanted))
+            })
+            .or_else(|| all.iter().copied().find(|w| has_phrase(&w.title, wanted)))
+            .or_else(|| {
+                let l = wanted.to_lowercase();
+                all.iter()
+                    .copied()
+                    .find(|w| w.title.to_lowercase().contains(&l))
+            })
+            .cloned()
     }
 
     /// Looks every half second until `expect` holds (or, with none, until
@@ -1122,6 +1480,117 @@ mod tests {
         assert!(matches!(r.outcome, Outcome::Refused { .. }));
     }
     use super::{Changes, Outcome, Performed, extension, names_window, opened_another_program};
+
+    #[test]
+    fn only_the_tasks_own_windows_are_told_by_title() {
+        let windows = [
+            (1, "Mail.exe", "Results from Dr Khan - Mail"),
+            (2, "Mail.exe", "Inbox - Mail"),
+            (3, "Editor.exe", "plan - Editor"),
+            (4, "Player.exe", "Songs - Player"),
+            (5, "Viewer.exe", "New one - Viewer"),
+        ];
+        let mut zone = super::Zone::default();
+        zone.begin([1, 2, 3, 4].into_iter(), Some(3));
+        // Only the first look counts as the beginning.
+        zone.begin([5].into_iter(), Some(1));
+        assert_eq!(
+            super::labels_of(windows.into_iter(), &zone, "play something in Songs"),
+            [
+                "another window of mail.exe (1)",
+                "another window of mail.exe (2)",
+                "plan - Editor",
+                "Songs - Player",
+                "New one - Viewer",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_window_is_the_tasks_only_for_a_reason() {
+        let mut z = super::Zone::default();
+        z.begin([1, 2].into_iter(), Some(3));
+        let has = |z: &super::Zone, h, goal: &str| z.has(h, "Inbox - Mail", goal);
+        // The one it began in, and one that opened since.
+        assert!(has(&z, 3, "add a line"));
+        assert!(has(&z, 9, "add a line"));
+        // The person's others, until the goal names them or Buddy goes there.
+        assert!(!has(&z, 1, "add a line"));
+        assert!(has(&z, 1, "reply in Mail to Sam"));
+        z.used.insert(1);
+        assert!(has(&z, 1, "add a line"));
+        // Kept out: for no reason at all.
+        z.off_limits.extend([1, 3, 9]);
+        for h in [1, 3, 9] {
+            assert!(!has(&z, h, "reply in Mail to Sam"), "{h}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_isnt_the_tasks_is_never_told_by_what_it_shows() {
+        let title = r#"Dear "Noor" - C:\private - Mail"#;
+        let changes = Changes {
+            window: Some(format!("now in front: {title:?} (mail.exe)")),
+            disappeared: vec!["button \"Close\"".into()],
+            ..Default::default()
+        };
+        for o in [
+            Outcome::Happened {
+                changes: changes.clone(),
+            },
+            Outcome::Verified {
+                how: format!("a window titled {title} in front"),
+                changes: changes.clone(),
+            },
+            Outcome::Unexpected {
+                wanted: "x".into(),
+                changes: changes.clone(),
+            },
+        ] {
+            let summary = super::outcome_line(&o);
+            let p = super::withhold(
+                Performed {
+                    outcome: o,
+                    summary,
+                },
+                title,
+                "mail.exe",
+            );
+            let told = format!("{} {:?}", p.summary, p.outcome);
+            assert!(
+                !told.contains("Noor") && !told.contains("private"),
+                "{told}"
+            );
+            assert!(told.contains("isn't part of this task"), "{told}");
+            assert!(p.summary.contains("Close"), "the rest is kept: {told}");
+        }
+        let w = buddy_win::WindowInfo {
+            title: title.into(),
+            process: Some("mail.exe".into()),
+            ..some_window()
+        };
+        let v = super::not_ours(&w, vec!["letter - Editor".into()], &[]);
+        assert!(v.private && v.controls.is_empty() && v.texts.is_empty() && v.image.is_none());
+        let told = format!("{} {:?} {:?} {:?}", v.text, v.window, v.windows, v.notes);
+        assert!(!told.contains("Noor"), "{told}");
+        assert!(told.contains("mail.exe") && told.contains("letter - Editor"));
+    }
+
+    fn some_window() -> buddy_win::WindowInfo {
+        buddy_win::WindowInfo {
+            handle: buddy_win::Handle(1),
+            title: String::new(),
+            class: String::new(),
+            process: None,
+            pid: 0,
+            rect: buddy_core::Rect::new(0, 0, 10, 10),
+            monitor: buddy_win::Handle(0),
+            minimized: false,
+            visible: true,
+            cloaked: false,
+            elevated: None,
+        }
+    }
 
     #[test]
     fn a_goal_names_a_window_by_part_of_its_title() {

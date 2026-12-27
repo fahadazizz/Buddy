@@ -91,6 +91,10 @@ pub struct Changes {
     pub changed: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<String>,
+    /// Where the cursor now is, or what is now selected, in the text that
+    /// has the focus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caret: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_appeared: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -308,6 +312,12 @@ pub fn changes(before: &Observation, after: &Observation) -> Changes {
             }));
         }
 
+        let caret = |o: &Observation| o.elements.iter().find_map(|e| e.caret.clone());
+        let (kb, ka) = (caret(before), caret(after));
+        if kb != ka {
+            c.caret = ka.map(|k| crate::caret_words(&k));
+        }
+
         let texts = |o: &Observation| -> Vec<String> {
             o.app_texts.iter().map(|t| t.text.clone()).collect()
         };
@@ -363,6 +373,46 @@ fn focused(o: &Observation) -> Option<String> {
     o.elements.iter().find(|e| e.focused).map(label)
 }
 
+/// The control called `name` in `before`, as it is in `after`. A box whose
+/// name is its text (a file being renamed) changes name as it is typed in:
+/// then it is the same kind of control at the same place.
+fn followed<'a>(name: &str, before: &Observation, after: &'a Observation) -> Vec<&'a Element> {
+    let named: Vec<&Element> = after.elements.iter().filter(|e| e.name == name).collect();
+    if !named.is_empty() {
+        return named;
+    }
+    let mut was = before.elements.iter().filter(|e| e.name == name);
+    let (Some(b), None) = (was.next(), was.next()) else {
+        return Vec::new();
+    };
+    let same_window =
+        before.window.as_ref().map(|w| w.handle) == after.window.as_ref().map(|w| w.handle);
+    after
+        .elements
+        .iter()
+        .filter(|e| {
+            same_window
+                && e.role == b.role
+                && (e.rect.x - b.rect.x).abs() <= SAME_PLACE
+                && (e.rect.y - b.rect.y).abs() <= SAME_PLACE
+        })
+        .collect()
+}
+
+/// Whether text typed ends right at the cursor, given the cursor's line up
+/// to it. A long text wraps, so that line may hold only the text's end; then
+/// a few words of it must match.
+fn ends_at_cursor(typed: &str, line: &str) -> bool {
+    let last = typed.lines().last().unwrap_or_default().trim_end();
+    let line = line.trim_end();
+    !last.is_empty()
+        && (line.ends_with(last)
+            || (line.chars().count() >= 8 && last.ends_with(line.trim_start())))
+}
+
+/// How far a control's corner may move and still be the same place.
+const SAME_PLACE: i32 = 6;
+
 /// Whether `expect` holds in `after` (and, for appear/disappear, not before).
 pub fn met(expect: &Expect, before: &Observation, after: &Observation) -> bool {
     match expect {
@@ -374,22 +424,37 @@ pub fn met(expect: &Expect, before: &Observation, after: &Observation) -> bool {
         // doesn't count, and a field holding it before doesn't hide it.
         Expect::Appears(t) => shown_in_content(after, t) && !shown_in_content(before, t),
         Expect::Disappears(t) => mentions(before, t) && !mentions(after, t),
-        Expect::Value { of, is } => after.elements.iter().any(|e| {
-            e.name == *of
-                && e.value
-                    .as_deref()
-                    .is_some_and(|v| v.trim().to_lowercase() == is.trim().to_lowercase())
+        Expect::Value { of, is } => followed(of, before, after).iter().any(|e| {
+            e.value
+                .as_deref()
+                .is_some_and(|v| v.trim().to_lowercase() == is.trim().to_lowercase())
         }),
         Expect::Gains { of, text } => {
-            let count = |o: &Observation| {
-                o.elements
-                    .iter()
-                    .filter(|e| e.name == *of)
+            let count = |es: Vec<&Element>| {
+                es.iter()
                     .filter_map(|e| e.value.as_deref())
                     .map(|v| v.to_lowercase().matches(&text.to_lowercase()).count())
                     .max()
             };
-            !text.is_empty() && matches!((count(before), count(after)), (Some(b), Some(a)) if a > b)
+            // In a long text only the beginning is read: what stands just
+            // before the cursor shows what was typed there.
+            let typed_up_to = |es: Vec<&Element>| {
+                es.iter()
+                    .filter_map(|e| e.caret.as_ref())
+                    .find(|c| c.selected.is_empty())
+                    .map(|c| c.before.to_lowercase())
+            };
+            let (was, now) = (followed(of, before, before), followed(of, before, after));
+            let cut = now
+                .iter()
+                .any(|e| e.value.as_deref().is_some_and(|v| v.ends_with('…')));
+            let at_cursor = cut
+                && match (typed_up_to(was.clone()), typed_up_to(now.clone())) {
+                    (Some(b), Some(a)) => a != b && ends_at_cursor(&text.to_lowercase(), &a),
+                    _ => false,
+                };
+            !text.is_empty()
+                && (at_cursor || matches!((count(was), count(now)), (Some(b), Some(a)) if a > b))
         }
         Expect::Changed(name) => {
             let of = |o: &Observation| {
@@ -431,6 +496,7 @@ fn signature(o: &Observation) -> u64 {
     for e in &o.elements {
         (
             e.role, &e.name, &e.value, e.checked, e.selected, e.expanded, e.enabled, e.focused,
+            &e.caret,
         )
             .hash(&mut h);
     }
@@ -548,6 +614,11 @@ impl Eyes {
         let Some(tree) = tree else {
             return refused("that look has no readable controls".into());
         };
+        if !matches!(verb, Verb::ScrollIntoView | Verb::Focus)
+            && let Err(r) = self.reach(before, element, halt).await
+        {
+            return *r;
+        }
         let started = Instant::now();
         let since = buddy_win::presence::now();
         // Text goes where the control takes it: a field folded into it, if any.
@@ -999,6 +1070,41 @@ impl Eyes {
         }
     }
 
+    /// Brings the pointer to the control Buddy is about to work on, as a
+    /// hand does, so the person sees where it works. It presses nothing: a
+    /// control that can't be reached (scrolled away, covered) is worked on
+    /// all the same. Err: stopped, or the person keeps using the PC.
+    async fn reach(
+        &self,
+        before: &Observation,
+        e: &Element,
+        halt: Mark,
+    ) -> Result<(), Box<Report>> {
+        if !buddy_win::pointer::travels() {
+            return Ok(());
+        }
+        let Some(w) = before.window.as_ref().filter(|w| !w.minimized) else {
+            return Ok(());
+        };
+        let Some(r) = e.rect.intersect(w.rect).filter(|r| r.w > 1 && r.h > 1) else {
+            return Ok(());
+        };
+        let at = r.center();
+        buddy_win::overlay::step_aside();
+        if !buddy_win::pointer::shows(&[w.handle], at) {
+            return Ok(());
+        }
+        self.release_pointer().await;
+        let went = tokio::task::spawn_blocking(move || buddy_win::pointer::travel(at, halt)).await;
+        match went {
+            Ok(Err(InputError::Stopped)) => {
+                Err(Box::new(stopped(Changes::default(), 0.0, 0.0, None)))
+            }
+            Ok(Err(InputError::TookOver)) => wait_for_still_hands(halt).await,
+            _ => Ok(()),
+        }
+    }
+
     /// The input path shared by typing, key presses and clicks.
     #[allow(clippy::too_many_arguments)]
     async fn keys(
@@ -1016,6 +1122,11 @@ impl Eyes {
         };
         self.unpark_unless(before, method == Method::Pointer).await;
         if let Err(r) = wait_for_still_hands(halt).await {
+            return *r;
+        }
+        if let Some(e) = element
+            && let Err(r) = self.reach(before, e, halt).await
+        {
             return *r;
         }
         let started = Instant::now();
@@ -1573,6 +1684,91 @@ pub(crate) mod tests {
         assert!(!met(&Expect::Appears("plan".into()), &before, &before));
     }
 
+    #[test]
+    fn a_box_named_by_its_text_is_followed_as_it_is_typed_in() {
+        // A file being renamed: the box is called what it holds.
+        let named = |id, name: &str| el(id, Role::Edit, name, Some(name));
+        let gains = Expect::Gains {
+            of: "New folder".into(),
+            text: "2026".into(),
+        };
+        let is = Expect::Value {
+            of: "New folder".into(),
+            is: "2026".into(),
+        };
+        let before = obs(1, "Files", vec![named(3, "New folder")], &[]);
+        let after = obs(1, "Files", vec![named(3, "2026")], &[]);
+        assert!(met(&gains, &before, &after) && met(&is, &before, &after));
+        // Another box, elsewhere, of another kind or in another window isn't it.
+        let elsewhere = obs(1, "Files", vec![named(9, "2026")], &[]);
+        let kind = obs(
+            1,
+            "Files",
+            vec![el(3, Role::Text, "2026", Some("2026"))],
+            &[],
+        );
+        let window = obs(2, "Files", vec![named(3, "2026")], &[]);
+        for (o, why) in [(elsewhere, "place"), (kind, "kind"), (window, "window")] {
+            assert!(!met(&is, &before, &o), "{why}");
+        }
+        // While one of that name is there, that one is it.
+        let both = obs(
+            1,
+            "Files",
+            vec![named(3, "2026"), named(5, "New folder")],
+            &[],
+        );
+        assert!(!met(&is, &before, &both));
+    }
+
+    #[test]
+    fn typing_at_the_end_of_a_long_text_shows_at_the_cursor() {
+        let letter = |value: &str, before: &str, selected: &str| {
+            let mut e = el(3, Role::Document, "Letter", Some(value));
+            e.caret = Some(buddy_win::uia::Caret {
+                selected: selected.into(),
+                before: before.into(),
+                after: String::new(),
+            });
+            obs(1, "Letter", vec![e], &[])
+        };
+        let gains = |t: &str| Expect::Gains {
+            of: "Letter".into(),
+            text: t.into(),
+        };
+        let was = letter("Dear Sam …", "See you soon", "");
+        let now = letter("Dear Sam …", "Call the bank", "");
+        assert!(met(&gains("Call the bank"), &was, &now));
+        assert!(!met(&gains("Pay the rent"), &was, &now));
+        assert!(!met(&gains("Call the bank"), &now, &now), "nothing moved");
+        // It wrapped: the cursor's line holds only its end.
+        let wrapped = letter("Dear Sam …", "and pay the rent", "");
+        let long = "Call the bank about the loan, and pay the rent";
+        assert!(met(&gains(long), &was, &wrapped));
+        assert!(met(&gains("First line\nand pay the rent"), &was, &wrapped));
+        // A few letters in common prove nothing.
+        assert!(!met(&gains(long), &was, &letter("Dear Sam …", "rent", "")));
+        // Text that is highlighted wasn't typed; a text read whole is
+        // judged by itself, not by the cursor.
+        let marked = letter("Dear Sam …", "Call the bank", "bank");
+        assert!(!met(&gains("Call the bank"), &was, &marked));
+        let whole = letter("Dear Sam", "Call the bank", "");
+        assert!(!met(
+            &gains("Call the bank"),
+            &letter("Dear Sam", "", ""),
+            &whole
+        ));
+        // That the cursor moved, or words were selected, is a change.
+        assert!(changes(&was, &now).caret.is_some());
+        assert!(
+            changes(&now, &marked)
+                .caret
+                .unwrap()
+                .contains("selected text \"bank\"")
+        );
+        assert_eq!(changes(&now, &now).caret, None);
+    }
+
     pub(crate) fn el(id: u32, role: Role, name: &str, value: Option<&str>) -> Element {
         Element {
             id,
@@ -1587,6 +1783,7 @@ pub(crate) mod tests {
             checked: None,
             selected: None,
             expanded: None,
+            caret: None,
             dialog: None,
             details: Vec::new(),
             text_node: None,
@@ -1977,10 +2174,10 @@ pub(crate) mod tests {
         on.selected = Some(true);
         let before = obs(1, "W", vec![off.clone()], &[]);
         let after = obs(1, "W", vec![on], &[]);
-        assert!(read_back(&ReadBack::Control(off.clone()), &before, &after).is_some());
-        assert!(read_back(&ReadBack::Control(off.clone()), &before, &before).is_none());
+        assert!(read_back(&ReadBack::Control(Box::new(off.clone())), &before, &after).is_some());
+        assert!(read_back(&ReadBack::Control(Box::new(off.clone())), &before, &before).is_none());
         // Two controls with that label: which one changed is unknown.
         let twice = obs(1, "W", vec![off.clone(), off.clone()], &[]);
-        assert!(read_back(&ReadBack::Control(off), &twice, &after).is_none());
+        assert!(read_back(&ReadBack::Control(Box::new(off)), &twice, &after).is_none());
     }
 }

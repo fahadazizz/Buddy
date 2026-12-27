@@ -1,16 +1,29 @@
 //! What the mind (mind.rs) shares: the person, the task's report and how it
 //! ended, the screen as the brain reads it, the rules no brain can talk
-//! Buddy out of, and the rules for "done" evidence. Nothing in a report
-//! claims more than the outcomes show.
+//! Buddy out of. Nothing in a report claims more than the outcomes show.
 
 use std::time::Duration;
 
-use buddy_see::hands::has_phrase;
-
 use crate::BoxFut;
 use crate::action::{self, Action};
-use crate::brain::{Brain, CheckRequest};
 use crate::world::View;
+
+/// What a running task is doing now, for whoever shows it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Follow<'a> {
+    /// The brain is deciding.
+    Thinking,
+    /// The plan: its subgoals, in order.
+    Plan(&'a [String]),
+    /// Working on this subgoal (from 0).
+    Subgoal(usize),
+    /// About to do this.
+    Doing(&'a str),
+    /// Did this; `ok`: as it was meant to go.
+    Did { what: &'a str, ok: bool },
+    /// Checking the result.
+    Checking,
+}
 
 /// The person, as the task reaches them (by voice in use; scripted in
 /// tests and benchmark runs).
@@ -27,17 +40,19 @@ pub trait Person: Send + Sync {
     /// person who says "don't ask me again for that" can be given exactly
     /// that standing permission (§6.4).
     fn asked(&self, _class: &str, _program: &str, _action: &str) {}
+    /// What the task is doing now (nothing needs an answer).
+    fn follow(&self, _now: Follow<'_>) {}
 }
 
 /// How a task ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum End {
-    /// The brain said done and its evidence is on the current screen.
+    /// Done, as the independent judge saw it; `evidence` is what it saw.
     Done {
         summary: String,
         evidence: String,
     },
-    /// The brain said done, but its evidence couldn't be found on screen.
+    /// The mind said done, but nothing Buddy observed showed it.
     Unconfirmed {
         summary: String,
     },
@@ -50,8 +65,10 @@ pub enum End {
     Limit {
         which: &'static str,
     },
-    /// Nothing verified changed for too many steps.
-    Stuck,
+    /// It couldn't get further; `why` says how, in the person's words.
+    Stuck {
+        why: String,
+    },
     /// The person kept using the PC; Buddy waited and gave up.
     PersonBusy,
     /// The brain couldn't be reached or kept answering wrongly.
@@ -72,7 +89,7 @@ impl End {
             Self::Cannot { .. } => "cannot",
             Self::Stopped => "stopped",
             Self::Limit { .. } => "limit",
-            Self::Stuck => "stuck",
+            Self::Stuck { .. } => "stuck",
             Self::PersonBusy => "person busy",
             Self::BrainFailed { .. } => "brain failed",
             Self::Blind { .. } => "blind",
@@ -118,6 +135,9 @@ pub struct TaskReport {
     pub undo: Vec<crate::safety::UndoStep>,
     /// Brain calls the task made (plan, work, risk and done checks).
     pub calls: u32,
+    /// What the brain answered each turn, as it came, for finding out why a
+    /// task went wrong. Never spoken or kept in memory.
+    pub turns: Vec<String>,
 }
 
 impl TaskReport {
@@ -127,7 +147,7 @@ impl TaskReport {
         match &self.end {
             End::Done { summary, .. } => summary.clone(),
             End::Unconfirmed { summary } => format!(
-                "I think it's done ({summary}), but I couldn't confirm it on the screen, so please check."
+                "I think it's done ({summary}), but I couldn't confirm it, so please check."
             ),
             End::Cannot { reason } => format!("I couldn't do it: {reason}"),
             End::Stopped => "Stopped.".into(),
@@ -136,46 +156,11 @@ impl TaskReport {
                 which,
                 self.steps.len()
             ),
-            End::Stuck => {
-                "I got stuck: nothing I tried changed anything, so I stopped. It isn't finished."
-                    .into()
-            }
+            End::Stuck { why } => format!("I got stuck: {why}. It isn't finished."),
             End::PersonBusy => "You were using the PC, so I stopped the task.".into(),
             End::BrainFailed { error } => format!("I couldn't finish: {error}"),
             End::Blind { error } => format!("I couldn't see the screen: {error}"),
         }
-    }
-}
-
-/// The independent check of a "done" (brain.rs, CHECK_SYSTEM): a fresh
-/// request that sees only the goal, the claim, what was removed and the
-/// screen. A done is accepted only when it says the screen shows the goal
-/// met; a failed check is no confirmation (seen live: "done: the file does
-/// not exist", backed by "7 items" on screen).
-pub(crate) async fn confirm_done(
-    brain: &dyn Brain,
-    goal: &str,
-    summary: &str,
-    evidence: &str,
-    gone: &[String],
-    view: &View,
-    r: &mut TaskReport,
-) -> Result<(), String> {
-    let req = CheckRequest {
-        goal: goal.to_owned(),
-        summary: summary.to_owned(),
-        evidence: evidence.to_owned(),
-        removed: gone.to_vec(),
-        screen: screen_text(view),
-        image: view.image.clone(),
-    };
-    match brain.check(&req).await {
-        Ok(v) => {
-            r.tokens_in += v.tokens_in;
-            r.tokens_out += v.tokens_out;
-            if v.met { Ok(()) } else { Err(v.reason) }
-        }
-        Err(e) => Err(format!("the check couldn't run ({e})")),
     }
 }
 
@@ -245,15 +230,12 @@ pub(crate) fn refuse(action: &Action, view: &View) -> Option<String> {
 
 /// The brain names the control it means; a number that points at a
 /// different control is a slip (seen live: "press One" sent as Two's
-/// number), refused so it is never clicked.
+/// number), refused so it is never clicked. A number alone is no slip: it
+/// is read against the screen the brain saw.
 pub(crate) fn misnamed(action: &Action, named: Option<&str>, view: &View) -> Option<String> {
     let id = action.control()?;
     let c = view.control(id)?;
-    let Some(n) = named.map(str::trim).filter(|n| !n.is_empty()) else {
-        return Some(format!(
-            "say which control you mean: give `name` as shown for control {id}"
-        ));
-    };
+    let n = named.map(str::trim).filter(|n| !n.is_empty())?;
     let norm = |s: &str| {
         s.to_lowercase()
             .chars()
@@ -272,42 +254,26 @@ pub(crate) fn misnamed(action: &Action, named: Option<&str>, view: &View) -> Opt
     })
 }
 
-/// Whether the "done" evidence holds. A claim that something is gone
-/// ("\"old-log\" is gone") holds only for a removal Buddy itself saw, of an
-/// item not on the screen now: quoted text being present is the opposite of
-/// it. Any other evidence must be on the screen.
-pub(crate) fn backed(evidence: &str, view: &View, gone: &[String]) -> bool {
-    if claims_removal(evidence) {
-        removal_seen(evidence, view, gone)
-    } else {
-        on_screen(evidence, view) || removal_seen(evidence, view, gone)
-    }
-}
-
-/// Words saying something is no longer there.
-const GONE_WORDS: [&str; 8] = [
-    "gone",
-    "disappear",
-    "deleted",
-    "removed",
-    "no longer",
-    "not listed",
-    "not shown",
-    "closed",
-];
-
-/// Evidence that quotes items and, in its own words outside the quotes,
-/// says they are gone. Screen text that itself holds such a word ("Store
-/// closed on Sundays", quoted whole) is not a claim.
-fn claims_removal(evidence: &str) -> bool {
-    let outside: String = evidence
-        .split(['"', '\u{201c}', '\u{201d}'])
-        .step_by(2)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    evidence.contains(['"', '\u{201c}', '\u{201d}'])
-        && GONE_WORDS.iter().any(|w| outside.contains(w))
+/// Every text a person could read in the window: its title, its texts, its
+/// controls' names and values (never a password's), each item's details, and
+/// neighbouring texts read on as one (a row's cells side by side).
+pub(crate) fn shown_texts(view: &View) -> Vec<String> {
+    let mut out: Vec<String> = view
+        .window
+        .iter()
+        .map(String::as_str)
+        .chain(view.texts.iter().map(String::as_str))
+        .chain(view.controls.iter().flat_map(|c| {
+            std::iter::once(c.name.as_str()).chain(c.value.as_deref().filter(|_| !c.password))
+        }))
+        .map(one_space)
+        .filter(|t| !t.is_empty())
+        .collect();
+    out.extend(details(&view.text));
+    out.push(one_space(&view.texts.join(" ")));
+    let names: Vec<&str> = view.controls.iter().map(|c| c.name.as_str()).collect();
+    out.push(one_space(&names.join(" ")));
+    out
 }
 
 /// A summary in which Buddy says it didn't manage the goal (first person:
@@ -361,130 +327,8 @@ fn details(text: &str) -> Vec<String> {
 
 /// Text with every run of spaces made one (the screen's own spacing varies:
 /// "7:29 PM;  Type"), so a quote isn't refused for its spacing.
-fn one_space(s: &str) -> String {
+pub(crate) fn one_space(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Evidence for a removal: it says an item is gone, Buddy's own checks saw
-/// that item disappear during the task, and it isn't on the screen now.
-fn removal_seen(evidence: &str, view: &View, gone: &[String]) -> bool {
-    let l = evidence.to_lowercase();
-    if !GONE_WORDS.iter().any(|w| l.contains(w)) {
-        return false;
-    }
-    let absent = |g: &str| !on_screen(&format!("\"{g}\""), view);
-    let seen = |q: &str| {
-        gone.iter()
-            .any(|g| one_space(g).eq_ignore_ascii_case(&one_space(q)))
-    };
-    let quoted: Vec<&str> = evidence
-        .split(['"', '\u{201c}', '\u{201d}'])
-        .skip(1)
-        .step_by(2)
-        .map(str::trim)
-        .filter(|q| !q.is_empty())
-        .collect();
-    if quoted.is_empty() {
-        gone.iter().any(|g| {
-            !g.trim().is_empty() && has_phrase(&one_space(evidence), &one_space(g)) && absent(g)
-        })
-    } else {
-        // Every quoted item: seen to go, and not back.
-        quoted.iter().all(|q| seen(q) && absent(q))
-    }
-}
-
-/// Whether the "done" evidence is on the current screen: the whole of it, or
-/// every part the brain quoted.
-fn on_screen(evidence: &str, view: &View) -> bool {
-    // An odd number of quote marks is a slip (seen live: `name" (Size: 1.95
-    // KB`): no part is really quoted, so the text is read in pieces.
-    let marks = evidence.matches(['"', '\u{201c}', '\u{201d}']).count();
-    let unquoted;
-    let evidence = if marks % 2 == 1 {
-        unquoted = evidence.replace(['"', '\u{201c}', '\u{201d}'], " ");
-        unquoted.as_str()
-    } else {
-        evidence
-    };
-    let quoted: Vec<&str> = evidence
-        .split(['"', '\u{201c}', '\u{201d}'])
-        .skip(1)
-        .step_by(2)
-        .map(str::trim)
-        .filter(|q| !q.is_empty())
-        .collect();
-    // Unquoted evidence may be pieces of the screen joined together
-    // ("name (Size: 1.95 KB; Type: Text)"): each piece must be on screen;
-    // a "label: value" piece counts when both are.
-    let parts: Vec<&str> = if quoted.is_empty() {
-        evidence
-            .split([';', '(', ')', '\n'])
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .collect()
-    } else {
-        quoted
-    };
-    // What the brain was shown: the window, texts, controls' names and
-    // values, and each item's details (a file's size). Not the listing's
-    // markup (control numbers, positions), nor Buddy's own notes.
-    let hay: Vec<String> = view
-        .window
-        .iter()
-        .map(String::as_str)
-        .chain(view.texts.iter().map(String::as_str))
-        .chain(
-            view.controls
-                .iter()
-                .flat_map(|c| std::iter::once(c.name.as_str()).chain(c.value.as_deref())),
-        )
-        .map(one_space)
-        .chain(details(&view.text))
-        .collect();
-    let hay: Vec<&str> = hay.iter().map(String::as_str).collect();
-    let found = |p: &str| {
-        let p = one_space(p);
-        !p.is_empty() && hay.iter().any(|h| has_phrase(h, &p))
-    };
-    !parts.is_empty()
-        && parts.iter().all(|p| {
-            found(p)
-                || p.split_once(':').is_some_and(|(l, v)| {
-                    let (l, v) = (l.trim(), v.trim());
-                    !l.is_empty() && !v.is_empty() && found(l) && found(v)
-                })
-                || whole_items(p, &hay)
-        })
-}
-
-/// Whether `p` is several whole screen items side by side: a table row
-/// quoted as "Blue Kettle $34.50" when its cells are "Blue Kettle" and
-/// "$34.50" (seen live). Each piece must be a whole item, not part of one.
-fn whole_items(p: &str, hay: &[&str]) -> bool {
-    let words: Vec<&str> = p.split_whitespace().collect();
-    if words.len() < 2 {
-        return false;
-    }
-    let items: std::collections::HashSet<String> = hay
-        .iter()
-        .map(|h| {
-            h.split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase()
-        })
-        .filter(|h| !h.is_empty())
-        .collect();
-    // can[i]: words[i..] splits into whole items.
-    let n = words.len();
-    let mut can = vec![false; n + 1];
-    can[n] = true;
-    for i in (0..n).rev() {
-        can[i] =
-            (i + 1..=n).any(|j| can[j] && items.contains(&words[i..j].join(" ").to_lowercase()));
-    }
-    can[0]
 }
 
 /// The action in a few words, with its target as named on screen.
@@ -504,16 +348,40 @@ pub fn describe(action: &Action, view: &View) -> String {
             Some(t) if *verb == action::Verb::SetText => {
                 format!("set {} to \"{}\"", name(*control), clip(t, 60))
             }
+            Some(t) if *verb == action::Verb::SelectText => {
+                format!("select \"{}\" in {}", clip(t, 60), name(*control))
+            }
             _ => format!("{} {}", verb.name(), name(*control)),
         },
         Action::Type { control, text, .. } => {
             format!("type \"{}\" into {}", clip(text, 60), name(*control))
         }
         Action::Keys { keys, .. } => format!("press {keys}"),
-        Action::Point { at, gesture, .. } => match at {
-            action::Spot::Control(c) => format!("{gesture:?} on {}", name(*c)).to_lowercase(),
-            action::Spot::InWindow { x, y } => format!("{gesture:?} at ({x}, {y})").to_lowercase(),
-        },
+        Action::Point {
+            at, gesture, held, ..
+        } => {
+            let spot = |s: &action::Spot| match s {
+                action::Spot::Control(c) => name(*c),
+                action::Spot::InWindow { x, y } => format!("({x}, {y})"),
+            };
+            let held: String = [
+                (buddy_core::Modifiers::CTRL, "ctrl+"),
+                (buddy_core::Modifiers::SHIFT, "shift+"),
+                (buddy_core::Modifiers::ALT, "alt+"),
+            ]
+            .iter()
+            .filter(|(k, _)| held.contains(*k))
+            .map(|(_, k)| *k)
+            .collect();
+            let what = match (gesture, at) {
+                (action::Gesture::Drag(to), _) => format!("drag {} to {}", spot(at), spot(to)),
+                (_, action::Spot::Control(_)) => {
+                    format!("{gesture:?} on {}", spot(at)).to_lowercase()
+                }
+                _ => format!("{gesture:?} at {}", spot(at)).to_lowercase(),
+            };
+            format!("{held}{what}")
+        }
         Action::Scroll {
             control,
             down,
@@ -548,7 +416,7 @@ pub(crate) fn clip(s: &str, n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{backed, details, misnamed, refuse, says_it_failed};
+    use super::{details, misnamed, refuse, says_it_failed};
     use crate::action::{Action, ExpectSpec, Verb};
     use crate::world::{Control, View};
 
@@ -591,61 +459,6 @@ mod tests {
     }
 
     #[test]
-    fn done_evidence_must_be_on_the_screen_whole_or_in_every_piece() {
-        let v = app();
-        assert!(backed("Welcome", &v, &[]));
-        assert!(
-            backed("Test App (Display: 0; Welcome)", &v, &[]),
-            "pieces, all there"
-        );
-        assert!(!backed("Test App (Display: 7; Welcome)", &v, &[]));
-        assert!(!backed("Welcome; Saved", &v, &[]));
-        assert!(backed("Display 0", &v, &[]), "whole items side by side");
-        assert!(!backed("Display Wel", &v, &[]), "not parts of items");
-        assert!(backed(
-            "the display reads \"0\" and \"Welcome\" shows",
-            &v,
-            &[]
-        ));
-        assert!(
-            !backed("\"0\" and \"Goodbye\"", &v, &[]),
-            "every quote must be there"
-        );
-        assert!(!backed("Message sent", &v, &[]));
-        let mut ten = app();
-        ten.controls[0].value = Some("10".into());
-        assert!(
-            !backed("1", &ten, &[]),
-            "a whole phrase, not part of a word"
-        );
-    }
-
-    #[test]
-    fn done_evidence_is_read_whatever_its_spacing_or_a_stray_quote() {
-        let mut v = app();
-        v.texts.push("7:29 PM;  Type: Text Source File".into());
-        v.texts.push("Size: 1.95 KB".into());
-        assert!(backed("\"7:29 PM; Type: Text Source File\"", &v, &[]));
-        assert!(backed("Welcome\" (Size: 1.95 KB", &v, &[]));
-    }
-
-    #[test]
-    fn a_removal_backs_done_only_if_buddy_saw_it_go_and_it_stays_gone() {
-        let gone = vec!["Welcome".to_string()];
-        assert!(
-            !backed("\"Welcome\" is gone", &app(), &gone),
-            "it is still there"
-        );
-        let mut v = app();
-        v.texts.clear();
-        assert!(backed("\"Welcome\" is gone", &v, &gone));
-        assert!(
-            !backed("\"report.docx\" is deleted", &v, &gone),
-            "never seen to go"
-        );
-    }
-
-    #[test]
     fn nothing_is_done_in_a_private_window_or_on_a_control_not_there() {
         let mut v = app();
         assert!(refuse(&press(99), &v).unwrap().contains("no control 99"));
@@ -663,7 +476,7 @@ mod tests {
         let v = app();
         assert!(misnamed(&press(3), Some("One"), &v).is_some());
         assert!(
-            misnamed(&press(2), None, &v).is_some(),
+            misnamed(&press(2), None, &v).is_none(),
             "the name must be given"
         );
         assert_eq!(

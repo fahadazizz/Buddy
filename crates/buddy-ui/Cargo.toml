@@ -1,0 +1,17 @@
+[package]
+name = "buddy-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+buddy-core = { version = "1.0.0", path = "../buddy-core" }
+buddy-win = { version = "1.0.0", path = "../buddy-win" }
+tracing = "0.1.45"
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+
+[lints]
+workspace = true

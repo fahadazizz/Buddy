@@ -5,8 +5,13 @@ use std::process::ExitCode;
 
 use buddy_memory::{Memory, NewFact, Source, Subject};
 
-/// Episodes are kept this many days; what they taught lives on.
-pub const RETENTION_DAYS: u64 = 30;
+/// Episodes are kept this many days; what they taught lives on. The
+/// settings say how many (`[memory] keep_days`).
+pub static KEEP_DAYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(30);
+
+fn keep_days() -> u64 {
+    KEEP_DAYS.load(std::sync::atomic::Ordering::SeqCst).into()
+}
 
 #[derive(Debug, clap::Subcommand)]
 pub enum MemoryAction {
@@ -77,7 +82,7 @@ pub static IN_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The person's memory store, at its usual place.
 pub fn open_default() -> Result<Memory, String> {
     let dir = Memory::default_dir().ok_or("%LOCALAPPDATA% is not set")?;
-    Memory::open(&dir, RETENTION_DAYS).map_err(|e| e.to_string())
+    Memory::open(&dir, keep_days()).map_err(|e| e.to_string())
 }
 
 /// What a learning run did, for the console.
@@ -100,8 +105,10 @@ fn brain_and_runtime(spec: &str) -> Option<(Box<dyn buddy_task::Brain>, tokio::r
     let usage = crate::known_folder("LOCALAPPDATA", &["Buddy", "usage.json"])
         .inspect_err(|e| eprintln!("buddy: {e}"))
         .ok()?;
-    let (key, rt) = crate::voice::key_and_runtime()?;
-    Some((crate::task::brain(spec, key.expose(), &usage), rt))
+    Some((
+        crate::task::brain(spec, &usage)?,
+        crate::voice::one_thread()?,
+    ))
 }
 
 pub fn run(action: MemoryAction) -> ExitCode {
@@ -109,7 +116,7 @@ pub fn run(action: MemoryAction) -> ExitCode {
         eprintln!("buddy: %LOCALAPPDATA% is not set");
         return ExitCode::from(1);
     };
-    let mut m = match Memory::open(&dir, RETENTION_DAYS) {
+    let mut m = match Memory::open(&dir, keep_days()) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("buddy: {e}");

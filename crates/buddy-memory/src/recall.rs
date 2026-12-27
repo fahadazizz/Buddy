@@ -30,6 +30,19 @@ pub struct Recalled {
     pub crowded: usize,
 }
 
+/// The share of a skill's own words (four letters or more) a goal must hold
+/// for it to be recalled when its program isn't in front or named: a person
+/// asks for what they want done, not for the program that does it.
+const SERVES_THE_GOAL: f64 = 0.25;
+
+/// Whether two words are the same, or one is the other with an ending
+/// ("rename", "renames").
+fn alike(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    a == b
+        || (short.chars().count() >= 4 && long.len() - short.len() <= 3 && long.starts_with(short))
+}
+
 /// Lower-case words of three or more letters or digits.
 pub(crate) fn words(s: &str) -> HashSet<String> {
     s.split(|c: char| !c.is_alphanumeric())
@@ -82,7 +95,8 @@ impl Memory {
         let goal = words(&r.goal);
         let shared = |text: &str| -> f64 {
             words(text)
-                .intersection(&goal)
+                .iter()
+                .filter(|w| goal.iter().any(|g| alike(w, g)))
                 .map(|w| {
                     let d = *df.get(w.as_str()).unwrap_or(&0) as f64;
                     ((n + 1.0) / (d + 1.0)).ln() + 0.1
@@ -98,15 +112,26 @@ impl Memory {
 
         let mut scored: Vec<(f64, Item)> = Vec::new();
         for s in skills {
-            let words_score = shared(&format!("{} {}", s.name, s.serves));
+            let purpose = format!("{} {}", s.name, s.serves);
+            let words_score = shared(&purpose);
             let place = touches(&s.programs, &s.sites);
-            if words_score > 0.0 && (place || (s.programs.is_empty() && s.sites.is_empty())) {
+            let long: Vec<String> = words(&purpose)
+                .into_iter()
+                .filter(|w| w.chars().count() >= 4)
+                .collect();
+            let held = long
+                .iter()
+                .filter(|w| goal.iter().any(|g| alike(w, g)))
+                .count();
+            let serves = held as f64 >= SERVES_THE_GOAL * long.len().max(1) as f64;
+            if words_score > 0.0 && (place || serves) {
                 let proven = if s.status == SkillStatus::Proven {
                     1.5
                 } else {
                     1.0
                 };
-                scored.push(((words_score + 2.0) * proven, Item::Skill(s)));
+                let here = if place { 2.0 } else { 1.0 };
+                scored.push(((words_score + here) * proven, Item::Skill(s)));
             }
         }
         for f in &self.facts {
@@ -197,6 +222,9 @@ fn skill_text(s: &Skill) -> String {
             st.success,
             st.hints.join(", ")
         ));
+        if let Some(c) = &st.check {
+            t.push_str(&format!("; check: {c}"));
+        }
     }
     t.push('\n');
     t

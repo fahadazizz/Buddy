@@ -97,6 +97,10 @@ pub struct SkillStep {
     /// How it was done, by identity (a control's role and name, a key, a
     /// command), never by coordinates.
     pub hints: Vec<String>,
+    /// The condition Buddy saw come true when it was done, with the skill's
+    /// parameters as `{name}`: the next use proves itself the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -194,6 +198,12 @@ pub struct Episode {
     pub programs: Vec<String>,
     pub sites: Vec<String>,
     pub plan: Vec<String>,
+    /// Per subgoal, the condition Buddy saw come true (empty: none did).
+    #[serde(default)]
+    pub checks: Vec<String>,
+    /// The followed skill's parameters and their values in this task.
+    #[serde(default)]
+    pub params: Vec<(String, String)>,
     pub steps: Vec<EpisodeStep>,
     /// The person's answers and corrections during the task.
     pub person: Vec<String>,
@@ -214,6 +224,8 @@ pub struct NewEpisode {
     pub programs: Vec<String>,
     pub sites: Vec<String>,
     pub plan: Vec<String>,
+    pub checks: Vec<String>,
+    pub params: Vec<(String, String)>,
     pub steps: Vec<EpisodeStep>,
     pub person: Vec<String>,
     pub ending: Ending,

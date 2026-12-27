@@ -1,9 +1,13 @@
 //! The brain's tools: their declarations (one set for every brain) and the
-//! parsing of a call into an [`Action`]. A call that doesn't parse is never
+//! parsing of a call into an [`Action`]. A call with only one possible reading
+//! is taken as meant ([`as_meant`]); any other that doesn't parse is never
 //! guessed at: the brain is told what was wrong and chooses again.
 
+use buddy_core::Modifiers;
 use buddy_see::hands::Expect;
 use serde_json::{Value, json};
+
+use crate::world::View;
 
 /// What the brain expects an action to change, as it said it. Turned into
 /// the hands' [`Expect`] when it makes sense; when it doesn't, the action is
@@ -125,6 +129,8 @@ pub enum Verb {
     Focus,
     ScrollIntoView,
     SetText,
+    /// Selects words inside a text, as dragging over them does.
+    SelectText,
 }
 
 impl Verb {
@@ -139,6 +145,7 @@ impl Verb {
             "focus" => Self::Focus,
             "scroll_into_view" => Self::ScrollIntoView,
             "set_text" => Self::SetText,
+            "select_text" | "highlight" => Self::SelectText,
             _ => return None,
         })
     }
@@ -154,6 +161,7 @@ impl Verb {
             Self::Focus => "focus",
             Self::ScrollIntoView => "scroll to",
             Self::SetText => "set the text of",
+            Self::SelectText => "select text in",
         }
     }
 }
@@ -164,6 +172,8 @@ pub enum Gesture {
     DoubleClick,
     RightClick,
     Hover,
+    /// Press here, move there, let go.
+    Drag(Spot),
 }
 
 /// Where a pointer gesture lands.
@@ -197,6 +207,8 @@ pub enum Action {
     Point {
         at: Spot,
         gesture: Gesture,
+        /// Keys held meanwhile (Ctrl-click, Shift-click, Ctrl-drag).
+        held: Modifiers,
         expect: ExpectSpec,
     },
     Scroll {
@@ -241,6 +253,37 @@ impl Action {
                 ..
             } => Some(*c),
             Self::Scroll { control, .. } => *control,
+            _ => None,
+        }
+    }
+
+    /// Drops an expectation that can't be checked: a change of a control that
+    /// isn't there.
+    pub fn drop_empty_expectation(&mut self, view: &View) {
+        let (Self::Act { expect, .. }
+        | Self::Type { expect, .. }
+        | Self::Keys { expect, .. }
+        | Self::Point { expect, .. }) = self
+        else {
+            return;
+        };
+        if let Some(Expect::Changed(of) | Expect::Gains { of, .. }) = &expect.expect
+            && !view
+                .controls
+                .iter()
+                .any(|c| c.name.trim().eq_ignore_ascii_case(of.trim()))
+        {
+            expect.expect = None;
+        }
+    }
+
+    /// The control a drag ends on, if it ends on one.
+    pub fn drop_control(&self) -> Option<u32> {
+        match self {
+            Self::Point {
+                gesture: Gesture::Drag(Spot::Control(c)),
+                ..
+            } => Some(*c),
             _ => None,
         }
     }
@@ -306,6 +349,156 @@ pub struct Call {
     pub named: Option<String>,
 }
 
+/// The call as a person would take it, where only one reading is possible:
+/// - no control, or number 0 (none has it): the one control with the name
+///   given; for typing, the field the cursor is in; for a press at a
+///   position, that spot;
+/// - a pointer gesture given with a press (a drag, a double-click, or a
+///   spot inside a text): that gesture;
+/// - a value to set, given only as the value expected: that value.
+/// - a verb given as the action ("do": "press"): `act` with that verb.
+///
+/// Anything else stays as it came, to be refused with what is missing.
+pub fn as_meant(item: &Value, view: &View) -> Value {
+    let mut m = item.clone();
+    let Some(o) = m.as_object_mut() else {
+        return m;
+    };
+    let text = |o: &serde_json::Map<String, Value>, k: &str| {
+        o.get(k)
+            .and_then(Value::as_str)
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+    };
+    for k in ["control", "to_control"] {
+        let none = o.get(k).is_some_and(|v| {
+            v.is_null() || v.as_f64() == Some(0.0) || v.as_str().is_some_and(|s| s.trim() == "0")
+        });
+        if none {
+            o.remove(k);
+        }
+    }
+    // What to do to a control, named as the action itself: `act` with it.
+    const ACTIONS: [&str; 9] = [
+        "act",
+        "type_text",
+        "keys",
+        "point",
+        "scroll",
+        "open",
+        "switch_window",
+        "wait",
+        "run",
+    ];
+    if let Some(d) = text(o, "do").map(|d| d.to_lowercase())
+        && !ACTIONS.contains(&d.as_str())
+        && Verb::parse(&d).is_some()
+    {
+        o.insert("do".into(), json!("act"));
+        o.insert("verb".into(), json!(d));
+    }
+    let what = text(o, "do").unwrap_or_default();
+    let verb = text(o, "verb").unwrap_or_default().to_lowercase();
+    if !o.contains_key("control")
+        && matches!(what.as_str(), "act" | "type_text" | "point" | "scroll")
+        && let Some(n) = text(o, "name")
+    {
+        let mut same = view
+            .controls
+            .iter()
+            .filter(|c| c.name.trim().eq_ignore_ascii_case(&n));
+        if let (Some(c), None) = (same.next(), same.next()) {
+            o.insert("control".into(), json!(c.id));
+        }
+    }
+    // Pressing with a key held (Ctrl to add to a selection, Shift to extend
+    // it) is a click with that key held.
+    if what == "act"
+        && matches!(verb.as_str(), "" | "press" | "click" | "select" | "toggle")
+        && o.contains_key("control")
+        && text(o, "keys").is_some_and(|k| held_keys(&k).is_some())
+    {
+        o.insert("do".into(), json!("point"));
+        o.insert("gesture".into(), json!("click"));
+        return m;
+    }
+    // Pressing with a gesture of the mouse is that gesture. Inside a text,
+    // where one presses matters: the cursor goes there.
+    if what == "act" && matches!(verb.as_str(), "" | "press" | "click" | "focus" | "open") {
+        let gesture = text(o, "gesture").unwrap_or_default().to_lowercase();
+        let spot = ["x", "y"]
+            .iter()
+            .all(|k| o.get(*k).is_some_and(Value::is_number));
+        let in_a_text = o
+            .get("control")
+            .and_then(Value::as_u64)
+            .and_then(|id| view.control(u32::try_from(id).ok()?))
+            .is_some_and(|c| matches!(c.role.as_str(), "edit" | "document"));
+        let as_gesture = match gesture.as_str() {
+            "drag" | "double_click" | "right_click" | "hover" => Some(gesture.as_str()),
+            "" | "click" if spot && in_a_text && verb != "open" => Some("click"),
+            _ => None,
+        };
+        if let Some(g) = as_gesture {
+            let g = g.to_owned();
+            o.insert("do".into(), json!("point"));
+            o.insert("gesture".into(), json!(g));
+            if spot && in_a_text {
+                o.remove("control");
+            }
+            return m;
+        }
+    }
+    if !o.contains_key("control") {
+        let at_a_spot =
+            o.get("x").is_some_and(Value::is_number) && o.get("y").is_some_and(Value::is_number);
+        match (what.as_str(), Verb::parse(&verb)) {
+            ("act", Some(v @ (Verb::Press | Verb::Open))) if at_a_spot => {
+                let gesture = if v == Verb::Open {
+                    "double_click"
+                } else {
+                    "click"
+                };
+                o.insert("do".into(), json!("point"));
+                o.insert("gesture".into(), json!(gesture));
+            }
+            ("type_text", _) if !at_a_spot => {
+                if let Some(c) = view.focused() {
+                    o.insert("control".into(), json!(c.id));
+                }
+            }
+            _ => {}
+        }
+    }
+    if what == "act"
+        && Verb::parse(&verb) == Some(Verb::SetText)
+        && text(o, "text").is_none()
+        && let Some(Expect::Value { of, is }) = ExpectSpec::parse(o.get("expect")).expect
+        && o.get("control")
+            .and_then(Value::as_u64)
+            .and_then(|id| view.control(u32::try_from(id).ok()?))
+            .is_some_and(|c| c.name.trim().eq_ignore_ascii_case(&of))
+    {
+        o.insert("text".into(), json!(is));
+    }
+    m
+}
+
+/// Keys held during a click, as written ("ctrl", "ctrl+shift"); None when
+/// anything else is among them.
+fn held_keys(keys: &str) -> Option<Modifiers> {
+    let mut m = Modifiers::NONE;
+    for k in keys.split(['+', ' ']).filter(|k| !k.is_empty()) {
+        match k.to_lowercase().as_str() {
+            "ctrl" | "control" => m = m | Modifiers::CTRL,
+            "shift" => m = m | Modifiers::SHIFT,
+            "alt" => m = m | Modifiers::ALT,
+            _ => return None,
+        }
+    }
+    (m != Modifiers::NONE).then_some(m)
+}
+
 /// Turns a tool call into a [`Call`]; Err says plainly what was wrong.
 pub fn parse(name: &str, args: &Value) -> Result<Call, String> {
     let s = |k: &str| {
@@ -334,8 +527,13 @@ pub fn parse(name: &str, args: &Value) -> Result<Call, String> {
             let verb = Verb::parse(&verb_s.to_lowercase())
                 .ok_or_else(|| format!("`act` has no verb `{verb_s}`"))?;
             let text = s("text");
+            if verb == Verb::SelectText && text.is_none() {
+                return Err("select_text needs `text`: the words to select".into());
+            }
             if verb == Verb::SetText && text.is_none() {
-                return Err("`act` with set_text needs `text`".into());
+                return Err(
+                    "set_text needs `text`: what to put there (for a slider, the number)".into(),
+                );
             }
             Action::Act {
                 control: control("control")?,
@@ -345,7 +543,10 @@ pub fn parse(name: &str, args: &Value) -> Result<Call, String> {
             }
         }
         "type_text" => Action::Type {
-            control: control("control")?,
+            control: num("control").and_then(|n| u32::try_from(n).ok()).ok_or(
+                "`type_text` types where the cursor is, and it is in no field now: press the \
+                     field first, or give its number",
+            )?,
             text: args
                 .get("text")
                 .and_then(Value::as_str)
@@ -359,11 +560,22 @@ pub fn parse(name: &str, args: &Value) -> Result<Call, String> {
             expect: expect(),
         },
         "point" => {
+            let to = match (num("to_control"), num("to_x"), num("to_y")) {
+                (Some(c), _, _) => u32::try_from(c).ok().map(Spot::Control),
+                (None, Some(x), Some(y)) if x <= 1000 && y <= 1000 => Some(Spot::InWindow {
+                    x: x as u16,
+                    y: y as u16,
+                }),
+                _ => None,
+            };
             let gesture = match s("gesture").as_deref().map(str::to_lowercase).as_deref() {
                 Some("click") | None => Gesture::Click,
                 Some("double_click") => Gesture::DoubleClick,
                 Some("right_click") => Gesture::RightClick,
                 Some("hover") => Gesture::Hover,
+                Some("drag") => Gesture::Drag(
+                    to.ok_or("a drag needs `to_control`, or `to_x` and `to_y` from 0 to 1000")?,
+                ),
                 Some(g) => return Err(format!("`point` has no gesture `{g}`")),
             };
             // A control given with a position too (copied from the screen
@@ -386,6 +598,11 @@ pub fn parse(name: &str, args: &Value) -> Result<Call, String> {
             Action::Point {
                 at,
                 gesture,
+                held: s("keys").map_or(Ok(Modifiers::NONE), |k| {
+                    held_keys(&k).ok_or(format!(
+                        "`point` holds only ctrl, shift or alt while it clicks, not \"{k}\""
+                    ))
+                })?,
                 expect: expect(),
             }
         }
@@ -445,55 +662,8 @@ fn unrole(s: &str) -> String {
     s.trim_matches('"').trim().to_owned()
 }
 
-/// Buddy's tools, JSON-schema style (lower-case types), the same for every
-/// brain. Kept short on purpose: measured on Live, the first version's
-/// declarations cost 4,860 tokens a step of a free 65,000-a-minute budget;
-/// how to write `expect` is explained once in the instructions instead.
-pub fn declarations() -> Vec<Value> {
-    let e = json!({"type": "string", "description": "What will change, e.g. \"appears Saved\" (see Expect)."});
-    let n =
-        json!({"type": "string", "description": "Your plan and progress, kept for the next step."});
-    let m = json!({"type": "string", "description": "The control's name as shown."});
-    let c = json!({"type": "integer", "description": "The control's number."});
-    let s = json!({"type": "string"});
-    vec![
-        json!({"name": "act", "description": "Use a numbered control as its app intends. press does what one click does: a list item is selected, not opened. open does what a double-click does: a folder, file or message opens (check the window title or contents changed before you rely on it).",
-            "parameters": {"type": "object", "properties": {"control": c, "name": m,
-                "verb": {"type": "string", "enum": ["press", "open", "toggle", "select", "expand", "collapse", "focus", "scroll_into_view", "set_text"]},
-                "text": {"type": "string", "description": "For set_text: the whole new value."},
-                "expect": e, "note": n}, "required": ["control", "name", "verb", "expect"]}}),
-        json!({"name": "type_text", "description": "Type at the caret of a numbered field; a final new line presses Enter.",
-            "parameters": {"type": "object", "properties": {"control": c, "name": m, "text": s, "expect": e, "note": n},
-                "required": ["control", "name", "text", "expect"]}}),
-        json!({"name": "keys", "description": "Press keys in the front window: one (\"ctrl+s\", \"enter\") or several in turn, space-separated (\"2 4 0\").",
-            "parameters": {"type": "object", "properties": {"keys": s, "expect": e, "note": n}, "required": ["keys", "expect"]}}),
-        json!({"name": "point", "description": "Mouse gesture on a control, or at x,y (0-1000 across and down the window). Last resort.",
-            "parameters": {"type": "object", "properties": {"control": c, "name": m,
-                "x": {"type": "integer"}, "y": {"type": "integer"},
-                "gesture": {"type": "string", "enum": ["click", "double_click", "right_click", "hover"]},
-                "expect": e, "note": n}, "required": ["gesture", "expect"]}}),
-        json!({"name": "scroll", "description": "Scroll a control or the window, until a text shows if given.",
-            "parameters": {"type": "object", "properties": {"control": c, "name": m,
-                "direction": {"type": "string", "enum": ["down", "up"]}, "until": s, "note": n}}}),
-        json!({"name": "open", "description": "Open an app by its Start menu name, a file or folder by full path, or a web address.",
-            "parameters": {"type": "object", "properties": {"what": s, "note": n}, "required": ["what"]}}),
-        json!({"name": "switch_window", "description": "Bring an open window to the front by its title.",
-            "parameters": {"type": "object", "properties": {"window": s, "note": n}, "required": ["window"]}}),
-        json!({"name": "wait", "description": "Wait up to some seconds for something to show.",
-            "parameters": {"type": "object", "properties": {"expect": e, "seconds": {"type": "integer"}, "note": n}, "required": ["expect", "seconds"]}}),
-        json!({"name": "ask", "description": "Ask the person a short question.",
-            "parameters": {"type": "object", "properties": {"question": s, "note": n}, "required": ["question"]}}),
-        json!({"name": "done", "description": "The goal is met, as the screen shows.",
-            "parameters": {"type": "object", "properties": {"summary": {"type": "string", "description": "For the person; the answer if they asked for information."},
-                "evidence": {"type": "string", "description": "Text copied exactly from the screen that shows it."}},
-                "required": ["summary", "evidence"]}}),
-        json!({"name": "cannot", "description": "The goal can't be reached.",
-            "parameters": {"type": "object", "properties": {"reason": s}, "required": ["reason"]}}),
-    ]
-}
-
-/// The same declarations with upper-case schema types, as the Live API's
-/// function declarations take them.
+/// Tool declarations (JSON-schema style, lower-case types) with upper-case
+/// types, as the Live API takes them.
 pub fn upper_case_types(mut tools: Vec<Value>) -> Vec<Value> {
     fn up(v: &mut Value) {
         match v {
@@ -520,6 +690,44 @@ pub fn upper_case_types(mut tools: Vec<Value>) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_held_while_pressing_is_held_during_the_click() {
+        let v = View::default();
+        let read = |x: Value| {
+            let m = as_meant(&x, &v);
+            parse(m["do"].as_str().unwrap(), &m)
+        };
+        for x in [
+            json!({"do": "act", "verb": "press", "control": 5, "keys": "ctrl"}),
+            json!({"do": "point", "gesture": "click", "control": 5, "keys": "Ctrl"}),
+        ] {
+            let Action::Point { held, gesture, .. } = read(x).unwrap().action else {
+                panic!()
+            };
+            assert_eq!((held, gesture), (Modifiers::CTRL, Gesture::Click));
+        }
+        // Not silently dropped when it can't be held.
+        assert!(read(json!({"do": "point", "control": 5, "keys": "ctrl+s"})).is_err());
+    }
+
+    #[test]
+    fn a_verb_given_as_the_action_is_that_act() {
+        let v = View::default();
+        let did = |x: Value| {
+            let m = as_meant(&x, &v);
+            (m["do"].clone(), m["verb"].clone())
+        };
+        for verb in ["press", "select_text", "set_text", "toggle"] {
+            let x = json!({"do": verb, "control": 5, "text": "a", "verb": "select"});
+            assert_eq!(did(x), (json!("act"), json!(verb)), "{verb}");
+        }
+        // An action of its own stays one, and nonsense stays refused.
+        for other in ["open", "run", "keys", "dance"] {
+            let x = json!({"do": other, "control": 5});
+            assert_eq!(did(x), (json!(other), Value::Null), "{other}");
+        }
+    }
 
     #[test]
     fn parses_an_act_with_its_expectation() {
@@ -668,14 +876,15 @@ mod tests {
 
     #[test]
     fn live_types_are_upper_case_and_property_names_untouched() {
-        let t = upper_case_types(declarations());
-        assert_eq!(t[0]["parameters"]["type"], "OBJECT");
-        assert_eq!(
-            t[0]["parameters"]["properties"]["control"]["type"],
-            "INTEGER"
-        );
-        // A property literally named "type" would be data, not a schema type;
-        // none of Buddy's tools has one, and the enum values stay as written.
-        assert_eq!(t[0]["parameters"]["properties"]["verb"]["enum"][0], "press");
+        let t = upper_case_types(crate::mind::work_tools());
+        let action = &t[0]["parameters"]["properties"]["actions"];
+        assert_eq!(action["type"], "ARRAY");
+        let p = &action["items"]["properties"];
+        assert_eq!(p["control"]["type"], "INTEGER");
+        // Enum values stay as written, and every tool has a schema.
+        assert_eq!(p["verb"]["enum"][0], "press");
+        assert!(t.iter().all(|t| t["parameters"]["type"] == "OBJECT"));
+        let t = upper_case_types(crate::mind::plan_tools());
+        assert!(t.iter().all(|t| t["parameters"]["type"] == "OBJECT"));
     }
 }

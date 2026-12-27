@@ -524,7 +524,225 @@ async fn brave_form_through_buddys_hands() {
         .args(["/T", "/F", "/PID", &pid.to_string()])
         .output();
     let _ = child.wait();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let _ = std::fs::remove_dir_all(&work);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A page with a table whose cells are fields, as sheets have, and a text a
+/// person formats.
+const WRITING_PAGE: &str = r#"<!doctype html><title>Buddy writing page</title>
+<table border=1><tr><th>Item<th>Quantity in the store room now</tr>
+<tr><td>Desk Lamp<td><input aria-label="Quantity, Desk Lamp" value="4" size=6></tr></table>
+<button onmousedown="event.preventDefault()" onclick="document.execCommand('bold');document.title='Buddy writing page '+document.getElementById('e').innerHTML.includes('<b>Packing list</b>')">Bold</button>
+<div id=e contenteditable=true role=textbox aria-label=Document><p>Packing list</p><p>Socks</p></div>"#;
+
+/// Ends a process this test started, with its children, however the test ends.
+struct EndsWith(u32);
+
+impl Drop for EndsWith {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &self.0.to_string(), "/T", "/F"])
+            .output();
+    }
+}
+
+/// Removes a folder this test made, however the test ends.
+struct Clears(std::path::PathBuf);
+
+impl Drop for Clears {
+    fn drop(&mut self) {
+        // A browser takes a moment to let go of its profile.
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+fn caret_of(o: &Observation) -> Option<&buddy_win::uia::Caret> {
+    o.elements.iter().find_map(|e| e.caret.as_ref())
+}
+
+/// Working inside a text, in a classic program and on a page: the text is
+/// there to work in, typing lands and is seen, words can be selected, and a
+/// menu Buddy opens isn't taken for the person's own hand.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "opens Notepad on a temporary file and Brave with a throwaway profile"]
+async fn writing_through_buddys_hands() {
+    use buddy_win::halt::Mark;
+    assert!(buddy_win::ensure_per_monitor_v2());
+    let work = std::env::temp_dir().join(format!("buddy-writing-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let _clears = Clears(work.clone());
+    let eyes = Eyes::new();
+    let mut failures = Vec::new();
+    let mut check = |what: &str, r: &Report, ok: bool| {
+        show(what, r);
+        if !ok {
+            failures.push(format!("{what}: {:?}", r.outcome));
+        }
+    };
+    let verified = |r: &Report| matches!(r.outcome, Outcome::Verified { .. });
+    let disturbed = |r: &Report| matches!(r.outcome, Outcome::Interrupted { .. });
+
+    // Notepad, with more text than Buddy keeps of a control's value.
+    let file = format!("buddy-writing-{}.txt", std::process::id());
+    let many: String = (0..120).map(|i| format!("line number {i}\r\n")).collect();
+    std::fs::write(work.join(&file), format!("{many}pay rent")).unwrap();
+    let mut notepad = std::process::Command::new("notepad.exe")
+        .arg(work.join(&file))
+        .spawn()
+        .unwrap();
+    let _ends = EndsWith(notepad.id());
+    let w = wait_for("Notepad", |w| w.title.starts_with(&file)).await;
+    bring_to_front(&w).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let obs = eyes.look(look_options()).await.unwrap();
+    let text = find(&obs, "Text Editor");
+    assert!(
+        !obs.elements.iter().any(|e| e.name.starts_with("Line ")),
+        "scroll bar parts are clutter"
+    );
+    let r = eyes
+        .press_keys(&obs, Some(text), "ctrl+end", None, Mark::now())
+        .await;
+    check("ctrl+end", &r, !disturbed(&r));
+    let obs = eyes.look(look_options()).await.unwrap();
+    eprintln!("  cursor: {:?}", caret_of(&obs));
+    let r = eyes
+        .type_text(&obs, Some(text), " today", None, Mark::now())
+        .await;
+    check("type at the end of a long text", &r, verified(&r));
+    let obs = eyes.look(look_options()).await.unwrap();
+    eprintln!("  cursor: {:?}", caret_of(&obs));
+    let r = eyes
+        .act(
+            &obs,
+            text,
+            Verb::SelectText("line number 7".into()),
+            None,
+            Mark::now(),
+        )
+        .await;
+    check("select words in Notepad", &r, verified(&r));
+    let obs = eyes.look(look_options()).await.unwrap();
+    eprintln!("  cursor: {:?}", caret_of(&obs));
+    let r = eyes
+        .act(
+            &obs,
+            text,
+            Verb::SelectText("nowhere at all".into()),
+            None,
+            Mark::now(),
+        )
+        .await;
+    check(
+        "select words that aren't there",
+        &r,
+        matches!(&r.outcome, Outcome::Refused { reason } if reason.contains("isn't in it")),
+    );
+    let obs = eyes.look(look_options()).await.unwrap();
+    let r = eyes
+        .act(&obs, find(&obs, "File"), Verb::Press, None, Mark::now())
+        .await;
+    check(
+        "open the File menu",
+        &r,
+        !disturbed(&r) && !matches!(r.outcome, Outcome::Refused { .. }),
+    );
+    let _ = notepad.kill();
+    let _ = notepad.wait();
+
+    if std::path::Path::new(BRAVE).exists() {
+        std::fs::write(work.join("page.html"), WRITING_PAGE).unwrap();
+        let mut child = std::process::Command::new(BRAVE)
+            .arg(format!(
+                "--user-data-dir={}",
+                work.join("profile").display()
+            ))
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--new-window",
+            ])
+            .arg(work.join("page.html"))
+            .spawn()
+            .unwrap();
+        let _ends = EndsWith(child.id());
+        let pid = child.id();
+        let w = wait_for("Brave", |w| {
+            w.pid == pid && w.title.starts_with("Buddy writing page")
+        })
+        .await;
+        bring_to_front(&w).await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let obs = eyes.look(look_options()).await.unwrap();
+        for e in obs.elements.iter().filter(|e| {
+            ["4", "Document", "Bold"].contains(&&*e.name) || e.name.contains("Desk Lamp")
+        }) {
+            eprintln!(
+                "  page: [{}] {:?} {:?} value {:?} {:?}",
+                e.id, e.role, e.name, e.value, e.rect
+            );
+        }
+        let r = eyes
+            .act(
+                &obs,
+                find(&obs, "Quantity, Desk Lamp"),
+                Verb::SetText("12".into()),
+                None,
+                Mark::now(),
+            )
+            .await;
+        check("set a field in a table", &r, verified(&r));
+        assert!(
+            !obs.elements.iter().any(|e| e.name == "4"),
+            "the cell only repeats its field"
+        );
+        let obs = eyes.look(look_options()).await.unwrap();
+        let r = eyes
+            .act(
+                &obs,
+                find(&obs, "Desk Lamp"),
+                Verb::Press,
+                None,
+                Mark::now(),
+            )
+            .await;
+        check(
+            "press a table cell",
+            &r,
+            !disturbed(&r) && !matches!(r.outcome, Outcome::Refused { .. }),
+        );
+        let obs = eyes.look(look_options()).await.unwrap();
+        let r = eyes
+            .act(
+                &obs,
+                find(&obs, "Document"),
+                Verb::SelectText("Packing list".into()),
+                None,
+                Mark::now(),
+            )
+            .await;
+        check("select words on a page", &r, verified(&r));
+        let obs = eyes.look(look_options()).await.unwrap();
+        eprintln!("  cursor: {:?}", caret_of(&obs));
+        let r = eyes
+            .act(
+                &obs,
+                find(&obs, "Bold"),
+                Verb::Press,
+                Some(Expect::Window("Buddy writing page true".into())),
+                Mark::now(),
+            )
+            .await;
+        check("make the selected words bold", &r, verified(&r));
+        close(&w);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     assert!(failures.is_empty(), "{failures:#?}");
 }

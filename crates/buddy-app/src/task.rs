@@ -7,13 +7,59 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Mutex;
 
-use buddy_task::brains::{InteractionsBrain, LiveBrain};
+use buddy_task::brains::{ChatBrain, InteractionsBrain, LiveBrain, PairBrain, Provider};
 use buddy_task::real::RealWorld;
 use buddy_task::{BoxFut, Brain, MindLimits, Person, TaskReport};
 
-/// The brain named by `spec`: `live:<model>` or an Interactions model ID.
-pub fn brain(spec: &str, key: &str, usage_file: &Path) -> Box<dyn Brain> {
-    match spec.strip_prefix("live:") {
+/// The brain named by `spec`: `live:<model>`, `nvidia:<model>`,
+/// `openrouter:<model>` or an Interactions model ID; or two of them, as
+/// `<decides>+<checks>`. Each uses its own service's stored key; None (said
+/// plainly) when one isn't stored.
+pub fn brain(spec: &str, usage_file: &Path) -> Option<Box<dyn Brain>> {
+    brain_at(spec, "", usage_file)
+        .inspect_err(|e| eprintln!("buddy: {e}"))
+        .ok()
+}
+
+/// The brain the settings name.
+pub fn brain_of(
+    settings: &buddy_core::config::Brain,
+    usage_file: &Path,
+) -> Result<Box<dyn Brain>, String> {
+    brain_at(&settings.spec(), &settings.custom_url, usage_file)
+}
+
+/// `custom_url`: where a `custom:<model>` answers.
+fn brain_at(spec: &str, custom_url: &str, usage_file: &Path) -> Result<Box<dyn Brain>, String> {
+    if let Some((decides, checks)) = spec.split_once('+') {
+        return Ok(Box::new(PairBrain {
+            decides: brain_at(decides.trim(), custom_url, usage_file)?,
+            checks: brain_at(checks.trim(), custom_url, usage_file)?,
+        }));
+    }
+    let service = Provider::of(spec);
+    let id = service.map_or("gemini", |(p, _)| p.id());
+    let key = buddy_win::secret::load(id).map_err(|e| e.to_string())?;
+    let key = key.as_ref().map_or("", |k| k.expose());
+    if let Some((provider, model)) = service {
+        if provider == Provider::Custom && custom_url.is_empty() {
+            return Err("the custom AI has no address yet: give one in the settings".into());
+        }
+        // A model on this PC needs no key.
+        if key.is_empty() && provider != Provider::Custom {
+            return Err(no_key(id));
+        }
+        return Ok(Box::new(ChatBrain {
+            provider,
+            model: model.into(),
+            key: key.into(),
+            url: provider.url(custom_url),
+        }));
+    }
+    if key.is_empty() {
+        return Err(no_key(id));
+    }
+    Ok(match spec.strip_prefix("live:") {
         Some(model) => Box::new(LiveBrain {
             model: model.into(),
             key: key.into(),
@@ -24,7 +70,13 @@ pub fn brain(spec: &str, key: &str, usage_file: &Path) -> Box<dyn Brain> {
             key: key.into(),
             thinking: "low".into(),
         }),
-    }
+    })
+}
+
+fn no_key(service: &str) -> String {
+    format!(
+        "no {service} key is stored: add one in Buddy's settings, or with `buddy key set {service}`"
+    )
 }
 
 /// The person, scripted: a fixed answer to every read-back, and answers to
@@ -134,10 +186,10 @@ pub fn run(
             }
         }
     };
-    let Some((key, rt)) = crate::voice::key_and_runtime() else {
+    let (Some(brain), Some(rt)) = (brain(brain_spec, usage_file), crate::voice::one_thread())
+    else {
         return ExitCode::FAILURE;
     };
-    let brain = brain(brain_spec, key.expose(), usage_file);
     let person = Scripted {
         yes,
         answers: Mutex::new(answers),

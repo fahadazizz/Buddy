@@ -31,6 +31,32 @@ static LAST_PHYSICAL: AtomicU64 = AtomicU64::new(0);
 /// System tick of the last injected event the hooks saw (Buddy's own).
 static LAST_INJECTED: AtomicU64 = AtomicU64::new(0);
 
+/// Until this tick, input a program injects is what a call of Buddy's own
+/// caused; 0: no such call. See [`own_call`].
+static OWN_CALL_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// How long after such a call its input may still arrive.
+const OWN_CALL_TAIL_MS: u64 = 50;
+
+/// While this lives, Buddy is in a UI Automation call that acts.
+#[derive(Debug)]
+pub struct OwnCall(());
+
+/// Marks the start of a UI Automation call that acts. For older controls
+/// (a classic menu, some table cells) Windows carries the call out by
+/// injecting mouse input of its own, unmarked (measured: 6 to 8 events
+/// within the call): it is Buddy's doing, not a person's. Input from a real
+/// mouse or keyboard counts as the person's all the same.
+pub fn own_call() -> OwnCall {
+    OWN_CALL_UNTIL.store(u64::MAX, Ordering::SeqCst);
+    OwnCall(())
+}
+
+impl Drop for OwnCall {
+    fn drop(&mut self) {
+        OWN_CALL_UNTIL.store(now() + OWN_CALL_TAIL_MS, Ordering::SeqCst);
+    }
+}
+
 /// Counts of the person's events by kind, for diagnosis (never which keys).
 static MOVES: AtomicU64 = AtomicU64::new(0);
 static BUTTONS: AtomicU64 = AtomicU64::new(0);
@@ -131,6 +157,7 @@ pub fn events_since(from: usize) -> Vec<Event> {
 
 fn note(injected: bool, buddy: bool) {
     let t = now();
+    let buddy = buddy || (injected && t <= OWN_CALL_UNTIL.load(Ordering::SeqCst));
     if LOG_ON.load(Ordering::Relaxed) {
         let i = LOG_NEXT.fetch_add(1, Ordering::Relaxed);
         // SAFETY: plain query.
@@ -147,7 +174,6 @@ fn note(injected: bool, buddy: bool) {
     if buddy {
         LAST_INJECTED.store(t, Ordering::Relaxed);
     } else {
-        let _ = injected;
         LAST_PHYSICAL.store(t, Ordering::Relaxed);
     }
 }
@@ -285,8 +311,42 @@ pub fn confirm_seen(sent: u64, wait: Duration) -> bool {
     }
 }
 
+/// For tests: records an event another program injected, as the hook would.
+#[doc(hidden)]
+pub fn simulate_foreign_input() {
+    note(true, false);
+}
+
 /// For tests: records a physical event now, as the hook would.
 #[doc(hidden)]
 pub fn simulate_physical_input() {
     note(false, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_windows_injects_for_buddys_own_call_is_not_a_persons() {
+        // One test, in order: the state is the process's own.
+        let seen_since = |f: &dyn Fn()| {
+            std::thread::sleep(Duration::from_millis(40));
+            let t = now();
+            f();
+            active_since(t)
+        };
+        // Another program's input is someone using the PC; so is a hand.
+        assert!(seen_since(&simulate_foreign_input));
+        assert!(seen_since(&simulate_physical_input));
+        {
+            let _call = own_call();
+            assert!(!seen_since(&simulate_foreign_input), "the call's own");
+            assert!(seen_since(&simulate_physical_input), "a hand all the same");
+        }
+        // Just after the call its input may still arrive; later it is
+        // someone else's again.
+        std::thread::sleep(Duration::from_millis(OWN_CALL_TAIL_MS));
+        assert!(seen_since(&simulate_foreign_input));
+    }
 }

@@ -17,8 +17,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect,
-    GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindowVisible,
+    EnumWindows, GW_OWNER, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindow,
+    GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindowVisible,
 };
 use windows::core::BOOL;
 
@@ -137,15 +137,22 @@ pub struct WindowInfo {
 pub fn foreground_window() -> Option<WindowInfo> {
     // SAFETY: no preconditions.
     let hwnd = unsafe { GetForegroundWindow() };
-    (!hwnd.is_invalid()).then(|| window_info(Handle(hwnd.0 as isize)))
+    let h = Handle(hwnd.0 as isize);
+    // The person typed in Buddy's own bar: what they work in is behind it.
+    if crate::overlay::is_ours(h) {
+        return app_windows().into_iter().find(|w| !w.minimized);
+    }
+    (!hwnd.is_invalid()).then(|| window_info(h))
 }
 
 /// The app windows a person could switch to, front to back: visible, not
 /// hidden by the shell, not owned by another window, with a title.
 pub fn app_windows() -> Vec<WindowInfo> {
+    // SAFETY: a plain query. The desktop is a window too, with a title.
+    let desktop = unsafe { GetShellWindow() }.0 as isize;
     top_windows()
         .into_iter()
-        .filter(|(w, owned)| !owned && !w.title.is_empty())
+        .filter(|(w, owned)| !owned && !w.title.is_empty() && w.handle.0 != desktop)
         .map(|(w, _)| w)
         .collect()
 }
@@ -180,6 +187,7 @@ fn top_windows() -> Vec<(WindowInfo, bool)> {
     };
     handles
         .into_iter()
+        .filter(|(h, _)| !crate::overlay::is_ours(*h))
         .map(|(h, owned)| (window_info(h), owned))
         .filter(|(w, _)| !w.cloaked)
         .collect()

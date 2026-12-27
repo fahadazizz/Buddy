@@ -268,6 +268,9 @@ impl Eyes {
             let mut frame = self.capturer.monitor(&monitor).await;
             // Private windows go black before anything reads the pixels.
             if let Ok(f) = frame.as_mut() {
+                for r in buddy_win::overlay::on_pictures() {
+                    f.blank(r);
+                }
                 for w in buddy_win::visible_windows() {
                     if self.privacy.is_private(&w) {
                         f.blank(w.rect);
@@ -392,6 +395,30 @@ impl Eyes {
     }
 }
 
+/// Where typing goes, in words.
+pub(crate) fn caret_words(c: &buddy_win::uia::Caret) -> String {
+    let end = |s: &str, n: usize| -> String {
+        let k = s.chars().count();
+        s.chars().skip(k.saturating_sub(n)).collect()
+    };
+    if !c.selected.is_empty() {
+        return format!("selected text \"{}\"", short(&c.selected, 120));
+    }
+    match (c.before.is_empty(), c.after.is_empty()) {
+        (true, true) => "the cursor is on an empty line".into(),
+        (true, false) => format!("the cursor is before \"{}\"", short(&c.after, 60)),
+        (false, true) => format!(
+            "the cursor is at the end of the line \"{}\"",
+            end(&c.before, 60)
+        ),
+        (false, false) => format!(
+            "the cursor is between \"{}\" and \"{}\"",
+            end(&c.before, 40),
+            short(&c.after, 40)
+        ),
+    }
+}
+
 impl Observation {
     /// This look without its pixels or controls snapshot: what crosses to
     /// another process (remote.rs).
@@ -415,13 +442,11 @@ impl Observation {
         }
     }
 
-    /// The observation as compact text for a language model.
+    /// The observation as compact text, positions in screen pixels.
     pub fn describe(&self) -> String {
-        let mut out = String::new();
         let m = &self.monitor;
-        let _ = writeln!(
-            out,
-            "Screen {} {}x{} at ({}, {}), scale {}%",
+        let screen = format!(
+            "Screen {} {}x{} at ({}, {}), scale {}%\n",
             m.device,
             m.rect.w,
             m.rect.h,
@@ -429,17 +454,41 @@ impl Observation {
             m.rect.y,
             (m.scale() * 100.0).round()
         );
+        let window = self
+            .window
+            .as_ref()
+            .map(|w| format!(" at ({}, {}) {}x{}", w.rect.x, w.rect.y, w.rect.w, w.rect.h));
+        self.told(screen, &window.unwrap_or_default(), |c| (c.x, c.y))
+    }
+
+    /// The same for whoever acts on it: positions run from 0 to 1000 across
+    /// and down the window, as the pointer's do (`Target::InWindow`), so a
+    /// place read here is the place clicked. Seen live: positions told in
+    /// pixels came back as thousandths and landed elsewhere.
+    pub fn describe_in_window(&self) -> String {
+        let r = self.window.as_ref().map_or(self.monitor.rect, |w| w.rect);
+        let part = |v: i32, from: i32, size: i32| {
+            let size = i64::from((size - 1).max(1));
+            ((i64::from(v - from) * 1000 + size / 2) / size).clamp(0, 1000) as i32
+        };
+        self.told(String::new(), "", |c| {
+            (part(c.x, r.x, r.w), part(c.y, r.y, r.h))
+        })
+    }
+
+    fn told(
+        &self,
+        mut out: String,
+        window_place: &str,
+        place: impl Fn(buddy_core::Point) -> (i32, i32),
+    ) -> String {
         match &self.window {
             Some(w) => {
                 let _ = writeln!(
                     out,
-                    "Active window: \"{}\" ({}) at ({}, {}) {}x{}",
+                    "Active window: \"{}\" ({}){window_place}",
                     w.title,
                     w.process.as_deref().unwrap_or("unknown app"),
-                    w.rect.x,
-                    w.rect.y,
-                    w.rect.w,
-                    w.rect.h
                 );
             }
             None => out.push_str("No active window\n"),
@@ -455,15 +504,15 @@ impl Observation {
             }
         );
         for e in &self.elements {
-            let c = e.rect.center();
+            let (x, y) = place(e.rect.center());
             let _ = write!(
                 out,
                 "[{}] {} \"{}\" at ({}, {})",
                 e.id,
                 e.role.as_str(),
                 short(&e.name, 120),
-                c.x,
-                c.y
+                x,
+                y
             );
             if !e.enabled {
                 out.push_str(" disabled");
@@ -486,6 +535,9 @@ impl Observation {
             if let Some(x) = e.expanded {
                 out.push_str(if x { " open" } else { " closed" });
             }
+            if let Some(c) = &e.caret {
+                let _ = write!(out, ", {}", caret_words(c));
+            }
             if !e.details.is_empty() {
                 let _ = write!(out, " ({})", short(&e.details.join("; "), 240));
             }
@@ -494,8 +546,8 @@ impl Observation {
         if !self.app_texts.is_empty() {
             let _ = writeln!(out, "Text in the window (exact, from the app):");
             for t in &self.app_texts {
-                let c = t.rect.center();
-                let _ = writeln!(out, "\"{}\" at ({}, {})", short(&t.text, 400), c.x, c.y);
+                let (x, y) = place(t.rect.center());
+                let _ = writeln!(out, "\"{}\" at ({}, {})", short(&t.text, 400), x, y);
             }
         }
         if !self.ocr_texts.is_empty() {
@@ -509,8 +561,8 @@ impl Observation {
                 }
             );
             for l in &self.ocr_texts {
-                let c = l.rect.center();
-                let _ = writeln!(out, "\"{}\" at ({}, {})", l.text, c.x, c.y);
+                let (x, y) = place(l.rect.center());
+                let _ = writeln!(out, "\"{}\" at ({}, {})", l.text, x, y);
             }
         }
         for w in &self.warnings {
@@ -556,6 +608,7 @@ mod tests {
             checked: None,
             selected: None,
             expanded: None,
+            caret: None,
             dialog: None,
             details: Vec::new(),
             text_node: None,
@@ -591,6 +644,7 @@ mod tests {
             checked: None,
             selected: None,
             expanded: None,
+            caret: None,
             dialog: None,
             details: vec![
                 "Date modified: 12/23/2026 9:07 AM".into(),

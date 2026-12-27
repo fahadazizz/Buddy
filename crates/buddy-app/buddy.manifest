@@ -2,7 +2,7 @@
 <!-- Embedded into buddy.exe by build.rs. Per-Monitor-V2 makes every coordinate
      Buddy sees (capture, UI Automation, input) physical pixels on every monitor. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Buddy" version="0.1.0.0"/>
+  <assemblyIdentity type="win32" name="Buddy" version="1.0.0.0"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

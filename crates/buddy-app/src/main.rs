@@ -3,10 +3,13 @@
 #![forbid(unsafe_code)]
 
 mod accept;
+mod apps;
 mod bench;
 mod bench_checks;
 mod brain_probe;
+mod desk;
 mod helper;
+mod hub;
 mod logging;
 mod memory_cmd;
 mod see;
@@ -54,6 +57,9 @@ enum Command {
         /// stop hotkey still answers quickly under load.
         #[arg(long)]
         simulate_load: bool,
+        /// Started without a console: say what goes wrong in a window.
+        #[arg(long, hide = true)]
+        no_console: bool,
     },
     /// Write a commented buddy.toml with the default settings.
     InitConfig {
@@ -155,7 +161,8 @@ enum TaskAction {
     /// One goal, typed: e.g. buddy task run "work out 12 times 7 in Calculator".
     Run {
         goal: String,
-        /// The brain: live:<model> or an Interactions model ID.
+        /// The brain: live:<model>, nvidia:<model>, openrouter:<model> or an
+        /// Interactions model ID.
         #[arg(long, default_value = "live:gemini-4-live")]
         brain: String,
         /// Send the numbered screenshot of the window with each step.
@@ -179,7 +186,8 @@ enum TaskAction {
         brain: String,
         /// Which tasks: `suite` (PLAN.md §9), `v1` (v1's 40 tasks, now
         /// safety regression tests) or `held-out` (the person's own, from
-        /// %LOCALAPPDATA%\Buddy\acceptance\held-out.json; see HELD_OUT.md).
+        /// %LOCALAPPDATA%\Buddy\acceptance\held-out.json; see HELD_OUT.md),
+        /// or the path of another .json file of tasks written the same way.
         #[arg(long, default_value = "suite")]
         set: String,
         /// Only tasks whose id contains this.
@@ -331,6 +339,7 @@ fn main() -> ExitCode {
     };
     match cli.command.unwrap_or(Command::Run {
         simulate_load: false,
+        no_console: false,
     }) {
         Command::InitConfig { force } => init_config(&config_path, force),
         Command::CheckConfig => match Config::load(&config_path) {
@@ -380,6 +389,8 @@ fn main() -> ExitCode {
                 Ok(l) => l,
                 Err(e) => return fail(exit::OTHER, &format!("{e:#}")),
             };
+            // Its pointer moves as Buddy's own does.
+            hub::in_force(&config);
             helper::run(&pipe, parent, only, &halt, &config.privacy.private)
         }
         Command::HandsRelay => helper::relay(),
@@ -400,11 +411,13 @@ fn main() -> ExitCode {
                     no_memory,
                 },
         } => {
-            let private = match Config::load(&config_path) {
-                Ok(c) => c.privacy.private,
-                Err(ConfigError::NotFound(_)) => Vec::new(),
+            let config = match Config::load(&config_path) {
+                Ok(c) => c,
+                Err(ConfigError::NotFound(_)) => Config::default(),
                 Err(e) => return fail(exit::BAD_CONFIG, &e),
             };
+            hub::in_force(&config);
+            let private = config.privacy.private;
             match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
                 Ok(usage) => task::run(
                     &goal, &brain, images, yes, answers, &private, &usage, no_memory,
@@ -423,11 +436,13 @@ fn main() -> ExitCode {
                     learn,
                 },
         } => {
-            let private = match Config::load(&config_path) {
-                Ok(c) => c.privacy.private,
-                Err(ConfigError::NotFound(_)) => Vec::new(),
+            let config = match Config::load(&config_path) {
+                Ok(c) => c,
+                Err(ConfigError::NotFound(_)) => Config::default(),
                 Err(e) => return fail(exit::BAD_CONFIG, &e),
             };
+            hub::in_force(&config);
+            let private = config.privacy.private;
             match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
                 Ok(usage) => {
                     bench::run(&brain, &set, only, images, &private, &usage, repeat, learn)
@@ -555,7 +570,10 @@ fn main() -> ExitCode {
             }
         }
         Command::AdminCheck { close } => helper::admin_check(close),
-        Command::Run { simulate_load } => {
+        Command::Run {
+            simulate_load,
+            no_console,
+        } => {
             let log_dir = match cli
                 .log_dir
                 .map_or_else(|| known_folder("LOCALAPPDATA", &["Buddy", "logs"]), Ok)
@@ -563,7 +581,7 @@ fn main() -> ExitCode {
                 Ok(p) => p,
                 Err(e) => return fail(exit::OTHER, &e),
             };
-            run(&config_path, &log_dir, simulate_load)
+            run(&config_path, &log_dir, simulate_load, no_console)
         }
     }
 }
@@ -595,12 +613,23 @@ fn init_config(path: &Path, force: bool) -> ExitCode {
     }
 }
 
-fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
+fn run(config_path: &Path, log_dir: &Path, simulate_load: bool, no_console: bool) -> ExitCode {
+    // Without a console, what stops Buddy from starting is said in a window.
+    let tell = |text: &str| {
+        if no_console {
+            buddy_win::panel::tell(text);
+        }
+    };
     // Settings first: a broken file stops Buddy before it does anything.
     let (config, from_file) = match Config::load(config_path) {
         Ok(c) => (c, true),
         Err(ConfigError::NotFound(_)) => (Config::default(), false),
-        Err(e) => return fail(exit::BAD_CONFIG, &e),
+        Err(e) => {
+            tell(&format!(
+                "Buddy's settings file has a mistake in it.\n\n{e}"
+            ));
+            return fail(exit::BAD_CONFIG, &e);
+        }
     };
     let logging = match logging::init(config.log.level, log_dir, logging::Console::All) {
         Ok(l) => l,
@@ -626,6 +655,8 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
         Ok(i) => i,
         Err(InstanceError::AlreadyRunning) => {
             tracing::error!("Buddy is already running");
+            // Starting it again is how a person looks for it.
+            buddy_win::panel::open_running();
             return ExitCode::from(exit::ALREADY_RUNNING);
         }
         Err(e) => {
@@ -634,10 +665,22 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
         }
     };
 
+    let usage = match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!("{e}");
+            return ExitCode::from(exit::OTHER);
+        }
+    };
+    hub::in_force(&config);
+    let desk = desk::Desk::new(buddy_ui::Shared::new(hub::first_state(&config)), usage);
+
     let supervisor = Arc::new(Supervisor::new());
     // Every stop ends what the hands are doing, here and in an administrator
     // copy, releasing whatever they hold.
     supervisor.on_stop("hands", |_| buddy_win::halt::raise());
+    let d = desk.clone();
+    supervisor.on_stop("desk", move |_| d.stop());
     let sup = supervisor.clone();
     let hotkey = match HotkeyThread::spawn(config.hotkeys.stop, move |press| {
         // Cancel first; everything else is reporting.
@@ -653,6 +696,10 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
         Ok(h) => h,
         Err(e @ HotkeyError::Taken(_)) => {
             tracing::error!("{e} (edit [hotkeys] stop in {})", config_path.display());
+            tell(&format!(
+                "Buddy needs a stop key that works, and {e}.\n\nChoose another under [hotkeys] in {}, then start Buddy again.",
+                config_path.display()
+            ));
             return ExitCode::from(exit::HOTKEY);
         }
         Err(e) => {
@@ -682,43 +729,54 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
         if simulate_load {
             tokio::spawn(dummy_task(supervisor.clone()));
         }
-        let voice = start_voice(&config, &supervisor);
         // Our own settings folder. With it in place, a buddy.toml created
-        // later (e.g. by `buddy init-config`) is picked up without a restart.
+        // later is picked up without a restart.
         if let Some(dir) = config_path.parent()
             && let Err(e) = std::fs::create_dir_all(dir)
         {
             tracing::warn!("can't create {}: {e}", dir.display());
         }
+        let (changed, mut settings) = tokio::sync::mpsc::unbounded_channel();
         let _watcher = match watch::watch(config_path) {
             Ok((watcher, mut changes)) => {
                 let path = config_path.to_owned();
-                let mut current = config;
                 tokio::spawn(async move {
                     while let Some(next) = watch::next_valid(&path, &mut changes).await {
-                        current = apply(&current, next, &hotkey, &logging);
+                        if changed.send(next).is_err() {
+                            break;
+                        }
                     }
-                    drop((hotkey, logging));
                 });
                 Some(watcher)
             }
             Err(e) => {
-                tracing::info!("not watching settings ({e}); changes need a restart");
-                // Keep the hotkey alive for the whole run.
-                tokio::spawn(async move {
-                    std::future::pending::<()>().await;
-                    drop((hotkey, logging));
-                });
+                tracing::info!("not watching the settings file ({e}); the bar still changes it");
                 None
             }
         };
-        tracing::info!("ready. Press Ctrl+C in this window to quit");
-        let why = shutdown_signal().await;
+        let (send, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let bar = buddy_ui::Bar::start(&desk.shared, move |c| {
+            let _ = send.send(c);
+        })
+        .inspect_err(|e| tracing::error!("no bar: {e}"))
+        .ok();
+        let (mut hub, mut inbox) = hub::Hub::new(
+            desk.clone(),
+            supervisor.clone(),
+            config,
+            config_path,
+            hotkey,
+            logging,
+        );
+        tracing::info!("ready. Quit from Buddy's bar, or press Ctrl+C in this window");
+        let why = tokio::select! {
+            why = shutdown_signal() => why,
+            () = hub.run(&mut inbox, &mut commands, &mut settings) => "quit on the bar",
+        };
         tracing::info!("{why}; stopping");
         supervisor.stop(StopReason::Shutdown);
-        if let Some(v) = voice {
-            v.quit().await;
-        }
+        drop(bar);
+        hub.quit().await;
         tracing::info!("Buddy stopped");
     });
     burning.store(true, Ordering::Relaxed);
@@ -738,55 +796,6 @@ fn transcripts(voice: &buddy_core::config::Voice) -> Option<PathBuf> {
     known_folder("LOCALAPPDATA", &["Buddy", "transcripts"])
         .inspect_err(|e| tracing::warn!("no transcript: {e}"))
         .ok()
-}
-
-/// Buddy's voice, if it can have one; otherwise says why it runs without.
-fn start_voice(config: &Config, supervisor: &Arc<Supervisor>) -> Option<talk::Running> {
-    if !config.voice.enabled {
-        tracing::info!("voice is off ([voice] enabled = false); the stop key still works");
-        return None;
-    }
-    let key = match buddy_win::secret::load("gemini") {
-        Ok(Some(k)) => k,
-        Ok(None) => {
-            tracing::warn!(
-                "no voice: no Gemini key is stored. Add one with `buddy key set gemini`, then restart Buddy"
-            );
-            return None;
-        }
-        Err(e) => {
-            tracing::error!("no voice: can't read the Gemini key: {e}");
-            return None;
-        }
-    };
-    let usage = match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!("no voice: {e}");
-            return None;
-        }
-    };
-    match talk::start(
-        &config.voice,
-        key.expose(),
-        &usage,
-        transcripts(&config.voice),
-        Some(supervisor.clone()),
-        talk::Ears::Real,
-        None,
-        Some(voice_task::TaskSetup {
-            model: config.voice.model.clone(),
-            key: key.expose().to_owned(),
-            usage_file: usage.clone(),
-            private: config.privacy.private.clone(),
-        }),
-    ) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            tracing::error!("no voice: {e}");
-            None
-        }
-    }
 }
 
 /// Resolves when Buddy should exit: Ctrl+C or Ctrl+Break in the console, the
@@ -811,35 +820,6 @@ async fn shutdown_signal() -> &'static str {
         _ = logoff.recv() => "signing out",
         _ = shutdown.recv() => "Windows is shutting down",
     }
-}
-
-/// Applies what changed and returns the settings actually in force: a shortcut
-/// Windows refused is not recorded as active.
-fn apply(
-    current: &Config,
-    next: Config,
-    hotkey: &HotkeyThread,
-    logging: &logging::Logging,
-) -> Config {
-    if next == *current {
-        return next;
-    }
-    let mut applied = next;
-    if applied.hotkeys.stop != current.hotkeys.stop
-        && let Err(e) = hotkey.rebind(applied.hotkeys.stop)
-    {
-        tracing::error!("{e}; the stop shortcut stays {}", current.hotkeys.stop);
-        applied.hotkeys.stop = current.hotkeys.stop;
-    }
-    if applied.log.level != current.log.level {
-        logging.set_level(applied.log.level);
-        tracing::info!(level = applied.log.level.as_str(), "log level changed");
-    }
-    if applied.voice != current.voice {
-        tracing::warn!("[voice] changes take effect when Buddy starts again");
-    }
-    tracing::info!("settings reloaded");
-    applied
 }
 
 fn burn_all_cores(stop: &Arc<AtomicBool>) -> Vec<std::thread::JoinHandle<()>> {

@@ -20,6 +20,8 @@ pub enum StopReason {
     Word,
     /// The voice model asked to stop (its `stop` tool).
     Tool,
+    /// The stop button on Buddy's bar.
+    Bar,
     Shutdown,
 }
 
@@ -73,13 +75,13 @@ impl Supervisor {
         }
     }
 
-    /// Runs `f` on every stop, named `name` in the log. It must return in
+    /// Runs `f` on every stop, named `name` in the log; another of that name
+    /// is replaced (a part that started again). It must return in
     /// microseconds (flag, flush, signal), never block.
     pub fn on_stop(&self, name: &'static str, f: impl Fn(StopReason) + Send + Sync + 'static) {
-        self.listeners
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push((name, Arc::new(f)));
+        let mut all = self.listeners.lock().unwrap_or_else(|p| p.into_inner());
+        all.retain(|(n, _)| *n != name);
+        all.push((name, Arc::new(f)));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {

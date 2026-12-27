@@ -26,6 +26,9 @@ pub struct Element {
     pub selected: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded: Option<bool>,
+    /// The cursor and the selected text, when typing goes here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caret: Option<buddy_win::uia::Caret>,
     /// Read-only facts shown inside the control, such as a file row's
     /// "Date modified: 12/23/2026 9:07 AM".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -356,6 +359,14 @@ fn is_row(role: Role) -> bool {
     matches!(role, Role::ListItem | Role::DataItem | Role::TreeItem)
 }
 
+/// A table cell with nothing to do of its own: on a page, one that holds a
+/// field takes the field's text as its name, and the field is what a person
+/// clicks and types in.
+fn merely_holds_a_field(cell: &Element) -> bool {
+    cell.role == Role::DataItem
+        && !(cell.actions.select || cell.actions.invoke || cell.actions.expand)
+}
+
 /// Drops a field inside a row that only repeats the row's name, such as
 /// Explorer's Name cell, which reports itself editable because a file can be
 /// renamed in place: the row already stands for it, and two marks for one
@@ -380,6 +391,7 @@ fn drop_cells_repeating_their_row(nodes: &[UiNode], kept: &mut Vec<Element>) {
             }
             let ri = kept.iter().position(|row| {
                 is_row(row.role)
+                    && !merely_holds_a_field(row)
                     && row.node != cell.node
                     && row.name.trim() == value
                     && is_ancestor(nodes, row.node, cell.node)
@@ -429,6 +441,25 @@ fn is_container(role: Role) -> bool {
     )
 }
 
+/// Whether a person can write in it: a letter, a note, a page being edited.
+fn takes_writing(n: &UiNode) -> bool {
+    matches!(n.role, Role::Edit | Role::Document) && n.actions.value && !n.read_only
+}
+
+/// Part of a scroll bar (its arrows, its page areas): scrolling is its own
+/// action, so these are only clutter beside the text they scroll.
+fn in_scroll_bar(nodes: &[UiNode], i: usize) -> bool {
+    let mut at = nodes[i].parent;
+    while let Some(p) = at {
+        let n = &nodes[p as usize];
+        if n.role == Role::ScrollBar {
+            return true;
+        }
+        at = n.parent;
+    }
+    false
+}
+
 /// Removes a control whose own mark would only confuse: a container with any
 /// marked control inside it (a clickable panel around buttons), or any control
 /// whose marked descendants cover most of it (a row behind its cells).
@@ -439,6 +470,11 @@ fn drop_covered_containers(nodes: &[UiNode], kept: &mut Vec<Element>) {
     let covered: Vec<bool> = kept
         .iter()
         .map(|outer| {
+            // Where a person writes is never just a container, whatever sits
+            // in it: links, pictures, its scroll bars.
+            if takes_writing(&nodes[outer.node]) {
+                return false;
+            }
             let inner: Vec<Rect> = kept
                 .iter()
                 .filter(|k| k.node != outer.node && is_ancestor(nodes, outer.node, k.node))
@@ -448,6 +484,20 @@ fn drop_covered_containers(nodes: &[UiNode], kept: &mut Vec<Element>) {
                 return false;
             }
             if is_container(outer.role) {
+                return true;
+            }
+            // A table cell that only shows what the field inside it holds:
+            // the field is what a person clicks and types in.
+            let mut fields = kept.iter().filter(|k| {
+                k.node != outer.node
+                    && is_ancestor(nodes, outer.node, k.node)
+                    && takes_writing(&nodes[k.node])
+            });
+            if merely_holds_a_field(outer)
+                && let (Some(f), None) = (fields.next(), fields.next())
+                && inner.len() == 1
+                && [f.value.as_deref(), Some(&*f.name)].contains(&Some(&*outer.name))
+            {
                 return true;
             }
             let r = outer.rect;
@@ -477,7 +527,7 @@ pub fn select(nodes: &[UiNode], visible: Rect, limit: usize) -> Selection {
     let ends = subtree_ends(nodes);
     let mut kept: Vec<Element> = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
-        if n.offscreen || !actionable(n) {
+        if n.offscreen || !actionable(n) || in_scroll_bar(nodes, i) {
             continue;
         }
         let Some(rect) = n.rect.intersect(visible) else {
@@ -494,7 +544,7 @@ pub fn select(nodes: &[UiNode], visible: Rect, limit: usize) -> Selection {
         // An unnamed panel or document says nothing a model can use (an
         // Electron window's outer shell, a drag strip). Buttons stay unnamed:
         // their icon shows in the marked screenshot.
-        if is_container(n.role) && name.is_empty() {
+        if is_container(n.role) && name.is_empty() && !takes_writing(n) {
             continue;
         }
         let element = Element {
@@ -510,6 +560,7 @@ pub fn select(nodes: &[UiNode], visible: Rect, limit: usize) -> Selection {
             checked: n.checked,
             selected: n.selected,
             expanded: n.expanded,
+            caret: n.caret.clone(),
             details: Vec::new(),
             dialog: dialog_text(nodes, i, &ends),
             text_node: None,
@@ -660,6 +711,7 @@ mod tests {
             checked: None,
             selected: None,
             expanded: None,
+            caret: None,
             parent,
             depth,
             dialog: false,
@@ -1204,6 +1256,92 @@ mod tests {
     }
 
     #[test]
+    fn where_a_person_writes_is_kept_whatever_sits_in_it() {
+        // Notepad: the text area holds its scroll bars, whose arrows are
+        // buttons. The text area was dropped as a mere container of them.
+        for (role, name) in [(Role::Document, "Text Editor"), (Role::Document, "")] {
+            let mut text = node(role, name, Rect::new(0, 40, 1000, 700), Some(0), 1);
+            text.focusable = true;
+            text.actions.value = true;
+            let mut arrow = node(
+                Role::Button,
+                "Line down",
+                Rect::new(980, 700, 20, 20),
+                Some(2),
+                3,
+            );
+            arrow.actions.invoke = true;
+            let mut link = node(
+                Role::Hyperlink,
+                "a link in the text",
+                Rect::new(20, 60, 100, 20),
+                Some(1),
+                2,
+            );
+            link.actions.invoke = true;
+            let mut nodes = vec![
+                node(Role::Window, "list - Notepad", SCREEN, None, 0),
+                text,
+                node(
+                    Role::ScrollBar,
+                    "Vertical",
+                    Rect::new(980, 40, 20, 700),
+                    Some(1),
+                    2,
+                ),
+                arrow,
+                link,
+            ];
+            let names = |nodes: &[UiNode]| -> Vec<(Role, String)> {
+                select(nodes, SCREEN, 100)
+                    .elements
+                    .into_iter()
+                    .map(|e| (e.role, e.name))
+                    .collect()
+            };
+            assert_eq!(
+                names(&nodes),
+                [
+                    (role, name.to_owned()),
+                    (Role::Hyperlink, "a link in the text".to_owned())
+                ]
+            );
+            // A page that is only read is still just what holds its links.
+            nodes[1].read_only = true;
+            assert_eq!(
+                names(&nodes),
+                [(Role::Hyperlink, "a link in the text".to_owned())]
+            );
+        }
+    }
+
+    #[test]
+    fn a_cell_is_its_field_when_it_only_shows_what_the_field_holds() {
+        for (cell_name, kept) in [("4", 1), ("4 in stock", 2)] {
+            let cell = node(
+                Role::DataItem,
+                cell_name,
+                Rect::new(100, 100, 300, 30),
+                Some(0),
+                1,
+            );
+            let mut field = node(
+                Role::Edit,
+                "Quantity, Desk Lamp",
+                Rect::new(104, 104, 80, 22),
+                Some(1),
+                2,
+            );
+            field.actions.value = true;
+            field.value = Some("4".into());
+            let nodes = vec![node(Role::Window, "Stock", SCREEN, None, 0), cell, field];
+            let s = select(&nodes, SCREEN, 100);
+            assert_eq!(s.elements.len(), kept, "{cell_name}");
+            assert_eq!(s.elements[kept - 1].role, Role::Edit);
+        }
+    }
+
+    #[test]
     fn containers_never_borrow_a_childs_label() {
         let mut grid = node(Role::DataGrid, "", Rect::new(0, 0, 400, 300), Some(0), 1);
         grid.actions.invoke = true;
@@ -1246,6 +1384,7 @@ mod tests {
             checked: None,
             selected: None,
             expanded: None,
+            caret: None,
             details: Vec::new(),
             dialog: None,
             text_node: None,

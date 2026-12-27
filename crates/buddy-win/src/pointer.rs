@@ -12,6 +12,8 @@
 //! - the person's "swap mouse buttons" setting is respected.
 
 use crate::halt::Mark;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use buddy_core::Point;
@@ -42,6 +44,128 @@ pub enum Button {
     Back,
     /// "Forward" (X2).
     Forward,
+}
+
+/// How fast the pointer travels, in percent; 0: it doesn't travel, it is
+/// borrowed for a gesture and put back.
+static SPEED: AtomicU32 = AtomicU32::new(0);
+
+/// Sets how Buddy moves the pointer, for the whole process: `Some(percent)`
+/// travels to where it works as a hand does, and stays there; None jumps,
+/// and puts it back.
+pub fn set_travel(percent: Option<u32>) {
+    SPEED.store(percent.map_or(0, |p| p.clamp(10, 1000)), Ordering::SeqCst);
+}
+
+/// Whether the pointer travels ([`set_travel`]).
+pub fn travels() -> bool {
+    travel_speed().is_some()
+}
+
+fn travel_speed() -> Option<u32> {
+    Some(SPEED.load(Ordering::SeqCst)).filter(|s| *s > 0)
+}
+
+/// What the pointer just did, for whoever shows it on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// Buddy works here now.
+    At(Point),
+    /// A button went down here.
+    Pressed(Point),
+}
+
+type Watcher = Box<dyn Fn(Seen) + Send + Sync>;
+static WATCHER: OnceLock<Watcher> = OnceLock::new();
+
+/// Tells `f` what the pointer does (once per process; `f` must return at
+/// once).
+pub fn on_seen(f: impl Fn(Seen) + Send + Sync + 'static) {
+    let _ = WATCHER.set(Box::new(f));
+}
+
+fn tell(s: Seen) {
+    if let Some(w) = WATCHER.get() {
+        w(s);
+    }
+}
+
+/// How far apart the points of a travel are in time.
+const TICK: Duration = Duration::from_millis(8);
+
+/// The points of a hand's movement from `from` to `to`, one per `TICK`: a
+/// slight curve, slow at both ends, longer for longer ways (Fitts' law with
+/// a target about 40 pixels wide), ending exactly on `to`.
+fn travel_path(from: Point, to: Point, percent: u32) -> Vec<Point> {
+    let (dx, dy) = (f64::from(to.x - from.x), f64::from(to.y - from.y));
+    let far = dx.hypot(dy);
+    if far < 2.0 {
+        return vec![to];
+    }
+    let ms = (80.0 + 95.0 * (far / 40.0 + 1.0).log2()) * 100.0 / f64::from(percent.max(1));
+    let n = (ms / TICK.as_millis() as f64).ceil().clamp(2.0, 400.0) as u32;
+    // To the side by a little of the way: which side depends on where it is
+    // going, so the same way always looks the same.
+    let side = if (from.x ^ to.y) & 1 == 0 { 1.0 } else { -1.0 };
+    let bow = side * (far * 0.07).min(60.0);
+    let (nx, ny) = (-dy / far, dx / far);
+    (1..=n)
+        .map(|i| {
+            if i == n {
+                return to;
+            }
+            let t = f64::from(i) / f64::from(n);
+            // Minimum jerk: how an arm speeds up and slows down.
+            let s = t * t * t * (10.0 + t * (6.0 * t - 15.0));
+            let off = bow * 4.0 * s * (1.0 - s);
+            Point {
+                x: from.x + (dx * s + nx * off).round() as i32,
+                y: from.y + (dy * s + ny * off).round() as i32,
+            }
+        })
+        .collect()
+}
+
+/// Moves the pointer to `to` as a hand does, pressing nothing: where Buddy
+/// is about to work. Does nothing when the pointer doesn't travel. Ends at
+/// once when the person takes the mouse, or at a stop.
+pub fn travel(to: Point, halt: Mark) -> Result<(), InputError> {
+    let Some(speed) = travel_speed() else {
+        return Ok(());
+    };
+    let desk = Desk::now();
+    if !desk.contains(to) {
+        return Ok(());
+    }
+    crate::overlay::step_aside();
+    let started = presence::now();
+    let path = travel_path(cursor(), to, speed);
+    let last = path.len() - 1;
+    for (i, p) in path.into_iter().enumerate() {
+        if halt.stopped() {
+            return Err(InputError::Stopped);
+        }
+        if presence::active_since(started) {
+            return Err(InputError::TookOver);
+        }
+        if desk.contains(p) {
+            let ev = mouse(
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE,
+                0,
+                Some(desk.norm(p)),
+            );
+            if i == 0 || i == last {
+                send_watched(&[ev])?;
+            } else {
+                send(&[ev])?;
+            }
+        }
+        if i < last {
+            std::thread::sleep(TICK);
+        }
+    }
+    tell(Seen::At(to));
+    Ok(())
 }
 
 /// One step of a gesture.
@@ -106,6 +230,11 @@ pub fn window_at(at: Point) -> Handle {
     // SAFETY: plain queries.
     let h = unsafe { GetAncestor(WindowFromPoint(POINT { x: at.x, y: at.y }), GA_ROOT) };
     Handle(h.0 as isize)
+}
+
+/// Where the pointer is.
+pub fn position() -> Point {
+    cursor()
 }
 
 fn cursor() -> Point {
@@ -221,6 +350,7 @@ impl Lease {
         if front.0 as isize != window.0 {
             return Err(InputError::NotInFront);
         }
+        crate::overlay::step_aside();
         let saved = cursor();
         let mut allowed = vec![window];
         allowed.extend_from_slice(also);
@@ -288,7 +418,25 @@ impl Lease {
 
     fn step(&mut self, step: &Step) -> Result<(), InputError> {
         match *step {
-            Step::Move(to) => self.move_to(to, MOUSE_EVENT_FLAGS(0), true),
+            Step::Move(to) => {
+                if let Some(speed) = travel_speed() {
+                    let path = travel_path(self.pos, to, speed);
+                    let last = path.len() - 1;
+                    for (i, p) in path.into_iter().enumerate() {
+                        // A curve may pass over a corner no monitor covers.
+                        if i == last || self.desk.contains(p) {
+                            self.move_to(p, MOUSEEVENTF_MOVE_NOCOALESCE, i == 0 || i == last)?;
+                        }
+                        if i < last {
+                            self.check()?;
+                            std::thread::sleep(TICK);
+                        }
+                    }
+                    tell(Seen::At(to));
+                    return Ok(());
+                }
+                self.move_to(to, MOUSE_EVENT_FLAGS(0), true)
+            }
             Step::Glide { to, steps, every } => {
                 let from = self.pos;
                 let n = steps.max(1);
@@ -314,6 +462,7 @@ impl Lease {
                 let (f, d) = button_flags(b, false, self.swapped);
                 send_watched(&[mouse(f, d, None)])?;
                 self.buttons.push(b);
+                tell(Seen::Pressed(self.pos));
                 Ok(())
             }
             Step::Up(b) => {
@@ -422,6 +571,10 @@ impl Lease {
         let released = send(&ups);
         if self.person_moved() {
             return Err(InputError::TookOver);
+        }
+        // A pointer that travels stays where it worked, as a hand does.
+        if travel_speed().is_some() {
+            return released;
         }
         // SAFETY: puts the cursor back where the person left it.
         let _ = unsafe { SetCursorPos(self.saved.x, self.saved.y) };
