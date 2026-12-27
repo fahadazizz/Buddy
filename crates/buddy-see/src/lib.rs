@@ -491,7 +491,15 @@ impl Observation {
     /// place read here is the place clicked. Seen live: positions told in
     /// pixels came back as thousandths and landed elsewhere.
     pub fn describe_in_window(&self) -> String {
-        let r = self.window.as_ref().map_or(self.monitor.rect, |w| w.rect);
+        self.told_within(self.window.as_ref().map_or(self.monitor.rect, |w| w.rect))
+    }
+
+    /// The same, with positions from 0 to 1000 across and down the screen.
+    pub fn describe_on_screen(&self) -> String {
+        self.told_within(self.monitor.rect)
+    }
+
+    fn told_within(&self, r: Rect) -> String {
         let part = |v: i32, from: i32, size: i32| {
             let size = i64::from((size - 1).max(1));
             ((i64::from(v - from) * 1000 + size / 2) / size).clamp(0, 1000) as i32

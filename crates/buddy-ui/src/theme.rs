@@ -34,4 +34,5 @@ pub const MIC: &str = "\u{E720}";
 pub const KEY: &str = "\u{E8D7}";
 pub const MOUSE: &str = "\u{E962}";
 pub const SHIELD: &str = "\u{EA18}";
+pub const BOOK: &str = "\u{E82D}";
 pub const INFO: &str = "\u{E946}";

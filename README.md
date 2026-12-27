@@ -8,7 +8,7 @@ Buddy is a small bar at the top of your screen. Hold a key and say what you want
 > "How much memory does this PC have?"
 > "No, the other folder."
 
-This is the first release. It is useful, and it still makes mistakes: see [Limits](#limits).
+It remembers what you tell it and how you corrected it, and can use commands for files and calculations. It is useful, and it still makes mistakes: see [Limits](#limits).
 
 ## Install
 
@@ -26,6 +26,7 @@ You need Windows 11, a microphone if you want to talk, and an AI key, which is f
 | Type | Point at the bar and type |
 | Correct it | Talk or type while it works |
 | Answer its question | Click Yes or No, or say it |
+| See or delete what it remembers | Settings, **Memory** |
 | Stop it at once | **Ctrl+Alt+Backspace**, or Stop on the bar |
 | Quit | Right-click the icon beside the clock |
 
@@ -35,14 +36,15 @@ The talk key, language, stop key, mouse speed and more are in the settings.
 
 - **No Buddy server, no account, no tracking.** Buddy runs on your PC and collects nothing. All the code is here to read.
 - **Your own AI key.** Buddy talks straight from your PC to the AI (Google's Gemini) with your key, which Windows keeps safe in Credential Manager.
-- **It only looks when you ask.** To do what you asked, it sends the AI your words and a picture of the screen, at the start and after each step. When you aren't asking for anything, nothing is sent. Google's [terms](https://ai.google.dev/gemini-api/terms) say how it handles this data; they differ for free and paid keys.
+- **It only looks when you ask.** To do what you asked, it sends the AI your words and a picture of the screen, at the start and after each step. Shortly after, it goes over what was said and done once more, to learn from it (you can turn that off). Otherwise nothing is sent. Google's [terms](https://ai.google.dev/gemini-api/terms) say how it handles this data; they differ for free and paid keys.
 - **Private apps stay private.** Password managers are blacked out in every picture, and so is any app you add in the settings.
 - **You have the last word.** Buddy is made to ask before it sends, pays, deletes, installs or changes an account, and one key stops it at once.
 
 ## Limits
 
 - It can click the wrong thing, or say something that isn't true. Check what matters.
-- It remembers the conversation for a while, but doesn't learn about you yet. That is next.
+- Long jobs with many steps in one app, such as a photo editor, often fail.
+- What it learns about you is only as good as what it was told. See and delete it under Settings, Memory.
 - It can't use windows that run as administrator.
 - With several monitors, it sees only the one you are working on. It needs the internet.
 

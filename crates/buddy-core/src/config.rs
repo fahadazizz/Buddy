@@ -71,6 +71,13 @@ motion = "natural"
 # How fast it travels, in percent (50 to 300).
 speed = 100
 
+[memory]
+# Buddy remembers what you tell it and what it did, in plain text files in
+# %LOCALAPPDATA%\Buddy\memory.
+remember = true
+# After its work it looks back, and notes what you corrected.
+learn = true
+
 [bar]
 # Buddy's bar at the top of the screen.
 show = true
@@ -92,7 +99,6 @@ pub struct Config {
     pub brain: Brain,
     pub mouse: Mouse,
     pub bar: Bar,
-    /// Not used yet: the brain has no memory so far.
     pub memory: Memory,
 }
 
@@ -272,6 +278,7 @@ impl Default for Bar {
 pub struct Memory {
     pub remember: bool,
     pub learn: bool,
+    /// From an earlier Buddy; not used any more.
     #[serde(deserialize_with = "keep_days")]
     pub keep_days: u32,
 }

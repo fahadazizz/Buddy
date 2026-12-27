@@ -75,6 +75,25 @@ pub struct Notice {
     pub at: Instant,
 }
 
+/// One thing Buddy remembers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Memo {
+    pub kind: MemoKind,
+    pub text: String,
+    /// The kind of work it is about.
+    pub about: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoKind {
+    /// What the person told it about themselves.
+    You,
+    /// How something is done.
+    Learned,
+    /// Past work.
+    Done,
+}
+
 /// Everything the bar shows.
 #[derive(Debug, Clone, Default)]
 pub struct State {
@@ -89,6 +108,8 @@ pub struct State {
     pub keys: Vec<String>,
     /// The models the key can use, once asked for.
     pub models: Vec<String>,
+    /// What Buddy remembers, as last read.
+    pub memos: Vec<Memo>,
     pub starts_with_windows: bool,
     /// How many changes to the settings were refused: the settings show what
     /// is in force again.
@@ -111,6 +132,12 @@ pub enum Command {
     RemoveKey(String),
     /// Fetch the list of models.
     ListModels,
+    /// Read what Buddy remembers.
+    ReadMemory,
+    /// The person tells Buddy something about themselves.
+    Remember(String),
+    Forget(Memo),
+    ForgetEverything,
     /// Move the pointer a little, to see how it moves.
     TryMouse,
     /// Open a page or a folder.

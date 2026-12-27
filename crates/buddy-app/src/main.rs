@@ -5,6 +5,7 @@
 mod brain;
 mod hub;
 mod keys;
+mod learning;
 mod logging;
 mod see;
 mod transcript;
@@ -71,6 +72,14 @@ enum Command {
     Key {
         #[command(subcommand)]
         action: KeyAction,
+    },
+    /// Tests: types each request to the brain without mouse, keyboard, windows
+    /// or sound.
+    #[command(hide = true)]
+    LearnTry {
+        /// Where its notes are kept.
+        notes: PathBuf,
+        requests: Vec<String>,
     },
     /// Tests: speaks each request to the brain with a computer voice,
     /// silently. It uses this PC's mouse and keyboard.
@@ -149,6 +158,18 @@ fn main() -> ExitCode {
             KeyAction::Status { service } => keys::key_status(service),
             KeyAction::Delete { service } => keys::key_delete(service),
         },
+        Command::LearnTry { notes, requests } => {
+            let config = Config::default();
+            let key = match buddy_win::secret::load("gemini") {
+                Ok(Some(k)) => k,
+                Ok(None) => return fail(exit::OTHER, &"no Gemini key is stored"),
+                Err(e) => return fail(exit::OTHER, &e),
+            };
+            match learning::run(&config, key.expose(), notes, &requests) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(exit::OTHER, &e),
+            }
+        }
         Command::Try { folder, requests } => {
             let config = match Config::load(&config_path) {
                 Ok(c) => c,

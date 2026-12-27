@@ -2,14 +2,14 @@
 //! key around it, and what it does as the bar and the transcript show it.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use buddy_core::Config;
 use buddy_core::config::{Connection, MicProcessing, TalkKey};
-use buddy_mind::{Hands, In, Mind, Out, in_words};
+use buddy_mind::{Hands, In, Learner, Mind, Out, in_words};
 use buddy_ui::{Ending, Question, Shared, Step, Task, Voice};
 use buddy_win::audio::{Mic, MicConfig, MicFrame, Processing, Speaker, SpeakerConfig};
 use buddy_win::talk::{TalkConfig, TalkEvent, TalkKeyThread};
@@ -21,8 +21,8 @@ use crate::transcript::Transcript;
 
 type Line = mpsc::UnboundedSender<In>;
 
-/// The brain as the settings have it.
-pub fn mind(config: &Config, key: &str) -> Mind {
+/// The brain as the settings have it, with its notes in `memory`.
+pub fn mind(config: &Config, key: &str, memory: &Path) -> Mind {
     let v = &config.voice;
     let mut m = Mind::new(
         &v.model,
@@ -34,6 +34,14 @@ pub fn mind(config: &Config, key: &str) -> Mind {
         Connection::Always => None,
         Connection::OnDemand => Some(Duration::from_secs(u64::from(v.keep_open_seconds))),
     };
+    match Learner::new(memory.to_owned()) {
+        Ok(mut l) => {
+            l.remembers = config.memory.remember;
+            l.looks_back = config.memory.learn;
+            m.learner = Some(l);
+        }
+        Err(e) => tracing::error!("Buddy can't remember: {}: {e}", memory.display()),
+    }
     m
 }
 
@@ -65,6 +73,7 @@ impl Brain {
         config: &Config,
         key: &str,
         shared: Shared,
+        memory: &Path,
         transcripts: Option<PathBuf>,
     ) -> Result<Self, String> {
         // Its hands leave the mouse and keyboard to the person.
@@ -83,7 +92,7 @@ impl Brain {
             tracing::info!("voice is off; typing and the stop key work");
             (None, None, Some(Voice::Off))
         };
-        let running = tokio::spawn(Arc::new(mind(config, key)).run(input, tell));
+        let running = tokio::spawn(Arc::new(mind(config, key, memory)).run(input, tell));
         let phase = Arc::new(Mutex::new(Phase::Quiet));
         let mut show = Show::new(shared.clone());
         let (p, sound) = (phase.clone(), speaker.clone());
@@ -123,6 +132,10 @@ impl Brain {
         let _ = self.to.send(In::Text(text));
     }
 
+    pub fn forget(&self) {
+        let _ = self.to.send(In::Forget);
+    }
+
     /// For stopping it from anywhere.
     pub fn line(&self) -> Line {
         self.to.clone()
@@ -159,7 +172,9 @@ impl Brain {
 
     pub async fn quit(self) {
         let _ = self.to.send(In::Quit);
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.running).await;
+        // It may look back once more at what was just done.
+        let within = buddy_mind::LAST_LOOK + Duration::from_secs(3);
+        let _ = tokio::time::timeout(within, self.running).await;
         let _ = tokio::time::timeout(Duration::from_secs(1), self.showing).await;
     }
 }

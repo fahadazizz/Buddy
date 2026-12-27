@@ -10,7 +10,7 @@ use buddy_win::secret::Secret;
 
 use crate::theme::*;
 use crate::ui::{Kind, Ui, id};
-use crate::{Command, Place, State, Voice};
+use crate::{Command, MemoKind, Place, State, Voice};
 
 /// (service, name, what it is for, where to get a key)
 const KEYS: &[(&str, &str, &str, &str)] = &[
@@ -33,6 +33,7 @@ enum Page {
     Keys,
     Voice,
     Mouse,
+    Memory,
     Safety,
     General,
 }
@@ -41,6 +42,7 @@ const PAGES: &[(Page, &str, &str)] = &[
     (Page::Keys, KEY, "API key"),
     (Page::Voice, MIC, "Voice"),
     (Page::Mouse, MOUSE, "Mouse"),
+    (Page::Memory, BOOK, "Memory"),
     (Page::Safety, SHIELD, "Privacy and safety"),
     (Page::General, INFO, "General"),
 ];
@@ -59,6 +61,8 @@ pub struct Settings {
     /// The list of models was asked for.
     asked_for: bool,
     replacing: Option<&'static str>,
+    /// "Forget everything" was pressed once.
+    sure: bool,
 }
 
 /// Where the next thing on a page goes.
@@ -84,6 +88,7 @@ impl Settings {
             texts: HashMap::new(),
             asked_for: false,
             replacing: None,
+            sure: false,
         };
         s.take(c);
         s
@@ -145,6 +150,10 @@ impl Settings {
             let key = id(("page", n));
             if ui.click(key, r) && !here {
                 self.page = *page;
+                self.sure = false;
+                if *page == Page::Memory {
+                    send(Command::ReadMemory);
+                }
                 ui.k.blur();
             }
             let over = ui.over(r);
@@ -226,6 +235,7 @@ impl Settings {
             Page::Keys => self.keys(ui, s, &mut at, send),
             Page::Voice => self.voice(ui, s, &mut at, send),
             Page::Mouse => self.mouse(ui, &mut at, send),
+            Page::Memory => self.memory(ui, s, &mut at, send),
             Page::Safety => self.safety(ui, &mut at, send),
             Page::General => self.general(ui, s, &mut at, send),
         }
@@ -485,6 +495,104 @@ impl Settings {
         }
     }
 
+    fn memory(&mut self, ui: &mut Ui<'_>, s: &State, at: &mut At, send: Send<'_>) {
+        note(
+            ui,
+            at,
+            "What Buddy knows and learned, in plain text files on this PC. The notes that fit go \
+             along when you ask for something.",
+        );
+        let m = &mut self.draft.memory;
+        let mut changed = false;
+        if row_switch(
+            ui,
+            at,
+            "Remember",
+            "What you tell it, and what it did for you.",
+            m.remember,
+        ) {
+            m.remember ^= true;
+            changed = true;
+        }
+        if m.remember
+            && row_switch(
+                ui,
+                at,
+                "Learn from your corrections",
+                "It looks back afterwards and notes what you corrected or how you like things.",
+                m.learn,
+            )
+        {
+            m.learn ^= true;
+            changed = true;
+        }
+        if changed {
+            self.save(send);
+        }
+
+        head(ui, at, "Tell Buddy something about you");
+        let f = Area::new(at.x, at.y, at.w - 84.0, 34.0);
+        let t = self.texts.entry("remember").or_default();
+        let e = ui.field(
+            id("remember"),
+            f,
+            t,
+            "My reports are in Documents, one folder a month",
+            false,
+        );
+        let add = ui.button(
+            id("add memo"),
+            Area::new(f.right() + 8.0, f.y, 76.0, 34.0),
+            "Add",
+            Kind::Quiet,
+        );
+        if (add || e.entered) && !t.trim().is_empty() {
+            send(Command::Remember(std::mem::take(t).trim().to_owned()));
+        }
+        at.y += 48.0;
+
+        for (kind, name, none) in [
+            (MemoKind::You, "What it knows about you", "Nothing yet."),
+            (MemoKind::Learned, "What it learned", "Nothing yet."),
+            (MemoKind::Done, "What it did", "Nothing yet."),
+        ] {
+            head(ui, at, name);
+            let mut all: Vec<_> = s.memos.iter().filter(|m| m.kind == kind).collect();
+            if kind == MemoKind::Done {
+                all.reverse();
+                all.truncate(20);
+            }
+            if all.is_empty() {
+                note(ui, at, none);
+            }
+            for m in all {
+                let about = if kind == MemoKind::Learned {
+                    m.about.as_str()
+                } else {
+                    ""
+                };
+                let key = id(("memo", &m.about, &m.text));
+                if text_row(ui, at, key, &m.text, about) {
+                    send(Command::Forget(m.clone()));
+                }
+            }
+        }
+        at.y += 8.0;
+        let text = if self.sure {
+            "Yes, erase all of it for good"
+        } else {
+            "Forget everything"
+        };
+        let b = Area::new(at.x, at.y, 230.0, 32.0);
+        if ui.button(id("forget all"), b, text, Kind::Danger) {
+            if self.sure {
+                send(Command::ForgetEverything);
+            }
+            self.sure ^= true;
+        }
+        at.y += 44.0;
+    }
+
     fn safety(&mut self, ui: &mut Ui<'_>, at: &mut At, send: Send<'_>) {
         note(
             ui,
@@ -690,7 +798,29 @@ fn row_slider(
     done
 }
 
-/// One remembered thing; true when the person forgets it.
+/// One remembered thing in full, over as many lines as it needs; true when
+/// the person forgets it.
+fn text_row(ui: &mut Ui<'_>, at: &mut At, key: u64, text: &str, about: &str) -> bool {
+    let w = at.w - 60.0;
+    let head = if about.is_empty() { 0.0 } else { 18.0 };
+    let h = head + ui.c.measure(text, BODY.wrapped(), w).1 + 16.0;
+    let r = Area::new(at.x, at.y, at.w, h);
+    ui.fill(r, 9.0, WHITE.fade(0.04));
+    if !about.is_empty() {
+        let a = Area::new(r.x + 12.0, r.y + 7.0, w, 18.0);
+        ui.label(about, a, 0.0, SMALL, FAINT);
+    }
+    ui.paragraph(text, r.x + 12.0, r.y + 8.0 + head, w, BODY, TEXT);
+    at.y += h + 6.0;
+    ui.icon_button(
+        key,
+        Area::new(r.right() - 36.0, r.y + (h - 28.0) / 2.0, 28.0, 28.0),
+        TRASH,
+        RED,
+    )
+}
+
+/// One listed name; true when the person forgets it.
 fn memo_row(ui: &mut Ui<'_>, at: &mut At, key: u64, title: &str, detail: &str) -> bool {
     let h = if detail.is_empty() { 34.0 } else { 48.0 };
     let r = Area::new(at.x, at.y, at.w, h);
