@@ -145,6 +145,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "buddy-mind"
+version = "1.0.0"
+dependencies = [
+ "base64",
+ "buddy-core",
+ "buddy-see",
+ "buddy-voice",
+ "buddy-win",
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "buddy-pixels"
 version = "1.0.0"
 dependencies = [
