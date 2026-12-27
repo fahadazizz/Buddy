@@ -12,10 +12,10 @@ This is the first release. It is useful, and it still makes mistakes: see [Limit
 
 ## Install
 
-You need Windows 11, a microphone if you want to talk, and a free Gemini key.
+You need Windows 11, a microphone if you want to talk, and an AI key, which is free.
 
 1. Download **BuddySetup.exe** from the [latest release](https://github.com/fahadazizz/Chuddy-Buddy/releases/latest) and run it. It needs no administrator rights. The program isn't signed yet, so Windows may warn you: choose **More info**, then **Run anyway**.
-2. Get a free key at [Google AI Studio](https://aistudio.google.com/apikey).
+2. Get your free key at [Google AI Studio](https://aistudio.google.com/apikey).
 3. Point at Buddy's bar, open the settings (the gear), and paste the key under **API key**.
 
 ## Use
@@ -31,12 +31,13 @@ You need Windows 11, a microphone if you want to talk, and a free Gemini key.
 
 The talk key, language, stop key, mouse speed and more are in the settings.
 
-## Safety and privacy
+## Private by design
 
-- Buddy is made to ask before it sends, pays, deletes, installs or changes an account. That check can miss something, so watch it where it matters.
-- When you ask for something, and after each step, **a picture of your screen goes to Google's Gemini**. With a free key, Google may use what you send to improve its products, and people may review it ([terms](https://ai.google.dev/gemini-api/terms)).
-- It doesn't look into password managers, or into any app you add to its private list.
-- Your key is kept in Windows Credential Manager. Transcripts and logs stay on your PC, in `%LOCALAPPDATA%\Buddy`.
+- **No Buddy server, no account, no tracking.** Buddy runs on your PC and collects nothing. All the code is here to read.
+- **Your own AI key.** Buddy talks straight from your PC to the AI (Google's Gemini) with your key, which Windows keeps safe in Credential Manager.
+- **It only looks when you ask.** To do what you asked, it sends the AI your words and a picture of the screen, at the start and after each step. When you aren't asking for anything, nothing is sent. Google's [terms](https://ai.google.dev/gemini-api/terms) say how it handles this data; they differ for free and paid keys.
+- **Private apps stay private.** Password managers are blacked out in every picture, and so is any app you add in the settings.
+- **You have the last word.** Buddy is made to ask before it sends, pays, deletes, installs or changes an account, and one key stops it at once.
 
 ## Limits
 
