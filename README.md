@@ -1,55 +1,67 @@
-# Buddy
+<p align="center"><img src="assets/logo.svg" width="96" alt=""></p>
+<h1 align="center">Buddy</h1>
+<p align="center">Talk to your Windows PC, and it does the work.</p>
 
-A voice-first desktop assistant for Windows 11, written in Rust. [PLAN.md](PLAN.md) is the design and the milestone list.
+Buddy is a small bar at the top of your screen. Hold a key and say what you want. It hears you, looks at your screen, and uses the mouse and keyboard to do it, in any app. You can correct it while it works.
 
-## Status: M0 (skeleton)
+> "Open YouTube and find a good cooking video."
+> "How much memory does this PC have?"
+> "No, the other folder."
 
-M0 includes:
+This is the first release. It is useful, and it still makes mistakes: see [Limits](#limits).
 
-- **`buddy.toml` settings.** Validated strictly: an unknown key or a bad value is an error, never a silent default. Changes apply while Buddy runs, and an invalid edit is rejected while the current settings stay.
-- **Stop hotkey** (default `Ctrl+Alt+Backspace`). It cancels everything Buddy is doing. It runs on its own time-critical thread and uses `RegisterHotKey`, which Windows can't silently remove the way it removes a slow low-level hook.
-- **Per-Monitor-V2 DPI awareness.** It comes from the embedded manifest and is checked at startup: Buddy refuses to run without it, because every coordinate it will use depends on it.
-- **One instance per session.**
-- **Logs.** They go to the console and a daily file in `%LOCALAPPDATA%\Buddy\logs`, kept for 14 days. `BUDDY_LOG` overrides the level, e.g. `BUDDY_LOG=debug`.
+## Install
 
-Not built yet: no voice, screen reading or input. Those are M1–M3.
+You need Windows 11, a microphone if you want to talk, and a free Gemini key.
 
-## Build and run
+1. Download **BuddySetup.exe** from the [latest release](https://github.com/fahadazizz/Chuddy-Buddy/releases/latest) and run it. It needs no administrator rights. The program isn't signed yet, so Windows may warn you: choose **More info**, then **Run anyway**.
+2. Get a free key at [Google AI Studio](https://aistudio.google.com/apikey).
+3. Point at Buddy's bar, open the settings (the gear), and paste the key under **API key**.
 
-Requires Rust (pinned in `rust-toolchain.toml`) and the Visual Studio C++ Build Tools.
+## Use
+
+| To | Do this |
+|---|---|
+| Talk | Hold **Right Ctrl**, speak, let go |
+| Type | Point at the bar and type |
+| Correct it | Talk or type while it works |
+| Answer its question | Click Yes or No, or say it |
+| Stop it at once | **Ctrl+Alt+Backspace**, or Stop on the bar |
+| Quit | Right-click the icon beside the clock |
+
+The talk key, language, stop key, mouse speed and more are in the settings.
+
+## Safety and privacy
+
+- Buddy is made to ask before it sends, pays, deletes, installs or changes an account. That check can miss something, so watch it where it matters.
+- When you ask for something, and after each step, **a picture of your screen goes to Google's Gemini**. With a free key, Google may use what you send to improve its products, and people may review it ([terms](https://ai.google.dev/gemini-api/terms)).
+- It doesn't look into password managers, or into any app you add to its private list.
+- Your key is kept in Windows Credential Manager. Transcripts and logs stay on your PC, in `%LOCALAPPDATA%\Buddy`.
+
+## Limits
+
+- It can click the wrong thing, or say something that isn't true. Check what matters.
+- It remembers the conversation for a while, but doesn't learn about you yet. That is next.
+- It can't use windows that run as administrator.
+- With several monitors, it sees only the one you are working on. It needs the internet.
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs) and Microsoft's C++ Build Tools.
 
 ```powershell
-cargo build --release
-.\target\release\buddy.exe init-config      # writes %APPDATA%\Buddy\buddy.toml
-.\target\release\buddy.exe check-config
-.\target\release\buddy.exe                  # run; Ctrl+C quits
+cargo run --release -p buddy-app --bin buddy              # run it
+powershell -ExecutionPolicy Bypass -File package.ps1      # make target\BuddySetup.exe
 ```
 
-To check the stop hotkey yourself, run `buddy run --simulate-load` and press the stop hotkey while every core is busy. The log shows how long the stop took to reach the running task.
-
-Exit codes:
-
-| Code | Meaning |
+| Crate | What it does |
 |---|---|
-| 2 | Invalid settings |
-| 3 | DPI awareness missing |
-| 4 | Already running |
-| 5 | Stop hotkey unavailable |
+| `buddy-app` | The program: ties everything together |
+| `buddy-mind` | The brain: one AI that hears, sees and acts |
+| `buddy-ui` | The bar and the settings |
+| `buddy-see` | Looks at the screen |
+| `buddy-win` | Everything that talks to Windows |
+| `buddy-core` | Settings and shared parts |
+| `buddy-setup` | The setup program |
 
-## Layout
-
-| Crate | Contents |
-|---|---|
-| `buddy-core` | Settings, shortcut parsing, the supervisor that owns cancellation. No `unsafe`. |
-| `buddy-win` | Every Win32 call: hotkey thread, DPI check, single-instance lock. |
-| `buddy-app` | The `buddy` executable: CLI, logging, settings reload, manifest. |
-
-## Checks
-
-```powershell
-cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-```
-
-`buddy-win/tests/stop_hotkey.rs` is the M0 acceptance test. It registers a real hotkey, saturates every core, and requires a stop to reach waiting work within 100 ms. It sends no keys to the desktop.
+How the brain works, and what was measured, is in [ONE_MIND.md](ONE_MIND.md).

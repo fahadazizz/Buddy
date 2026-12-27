@@ -8,10 +8,15 @@ $cargo = 'cargo'
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
 }
-# The programs name the source files they were made from; not the folders of
-# the person who built them.
-$home_ = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$home_=cargo" + [char]0x1f + "--remap-path-prefix=$PSScriptRoot=buddy"
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$env:CARGO_ENCODED_RUSTFLAGS = @(
+    # Microsoft's C runtime goes inside: a fresh Windows doesn't have it.
+    '-Ctarget-feature=+crt-static'
+    # The programs name the source files they were made from, but not the
+    # folders of the person who built them.
+    "--remap-path-prefix=$cargoHome=cargo"
+    "--remap-path-prefix=$PSScriptRoot=buddy"
+) -join [char]0x1f
 Push-Location $PSScriptRoot
 try {
     & $cargo build --release --locked -p buddy-app
