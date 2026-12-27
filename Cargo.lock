@@ -105,16 +105,12 @@ name = "buddy-app"
 version = "1.0.0"
 dependencies = [
  "anyhow",
- "base64",
  "buddy-core",
- "buddy-memory",
+ "buddy-mind",
  "buddy-see",
- "buddy-task",
  "buddy-ui",
- "buddy-voice",
  "buddy-win",
  "clap",
- "image",
  "notify",
  "serde_json",
  "tokio",
@@ -142,6 +138,21 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "buddy-mind"
+version = "1.0.0"
+dependencies = [
+ "base64",
+ "buddy-core",
+ "buddy-see",
+ "buddy-win",
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
 ]
 
 [[package]]
@@ -174,44 +185,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "buddy-task"
-version = "1.0.0"
-dependencies = [
- "base64",
- "buddy-core",
- "buddy-memory",
- "buddy-see",
- "buddy-voice",
- "buddy-win",
- "image",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "buddy-ui"
 version = "1.0.0"
 dependencies = [
  "buddy-core",
  "buddy-win",
  "image",
- "tracing",
-]
-
-[[package]]
-name = "buddy-voice"
-version = "1.0.0"
-dependencies = [
- "base64",
- "futures-util",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-tungstenite",
  "tracing",
 ]
 

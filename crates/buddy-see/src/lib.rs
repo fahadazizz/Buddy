@@ -212,6 +212,31 @@ impl Eyes {
         self.privacy.is_private(w)
     }
 
+    /// Only the picture of the monitor in use, at once: private windows and
+    /// Buddy's own are black in it. Comes with the window in front.
+    pub async fn picture(
+        &self,
+    ) -> Result<(buddy_win::Frame, Monitor, Option<buddy_win::WindowInfo>), SeeError> {
+        let window = foreground_window();
+        let all = monitors();
+        let monitor = window
+            .as_ref()
+            .and_then(|w| all.iter().find(|m| m.handle == w.monitor))
+            .or_else(|| all.first())
+            .cloned()
+            .ok_or(SeeError::NoMonitor)?;
+        let mut frame = self.capturer.monitor(&monitor).await?;
+        for r in buddy_win::overlay::on_pictures() {
+            frame.blank(r);
+        }
+        for w in buddy_win::visible_windows() {
+            if self.privacy.is_private(&w) {
+                frame.blank(w.rect);
+            }
+        }
+        Ok((frame, monitor, window))
+    }
+
     /// Looks at the monitor holding the foreground window (or the primary one).
     pub async fn look(&self, options: Options) -> Result<Observation, SeeError> {
         let started = Instant::now();

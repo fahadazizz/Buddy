@@ -69,7 +69,8 @@ enum Mood {
     Speaking,
     Working,
     Asking,
-    Good,
+    /// It has just finished and said something.
+    Said,
     Bad,
 }
 
@@ -81,7 +82,6 @@ pub struct BarView {
     shape: Shape,
     settings: Settings,
     ask: String,
-    answer: String,
     /// The question the person was last asked: its card opens by itself.
     asked: Option<u64>,
     /// Since when the pointer has been on the bar, or off it.
@@ -128,7 +128,6 @@ impl BarView {
             kept: Kept::default(),
             shape: Shape::Pill,
             ask: String::new(),
-            answer: String::new(),
             asked: None,
             on_since: None,
             off_since: None,
@@ -158,12 +157,10 @@ impl BarView {
         }
         if let Some(t) = &s.task {
             match &t.ended {
-                None if t.thinking || t.checking => return Mood::Thinking,
                 None => return Mood::Working,
                 Some((e, _, at)) if at.elapsed() < RESULT_FOR => {
                     return match e {
-                        Ending::Done => Mood::Good,
-                        Ending::NotDone => Mood::Bad,
+                        Ending::Finished => Mood::Said,
                         Ending::Stopped => Mood::Resting,
                     };
                 }
@@ -173,20 +170,13 @@ impl BarView {
         if fresh(s).is_some_and(|n| !n.good) {
             return Mood::Bad;
         }
-        if s.learning {
-            return Mood::Thinking;
-        }
         Mood::Resting
     }
 
     /// One line for the pill.
     fn line(s: &State) -> String {
         if let Some(q) = &s.question {
-            return if q.yes_or_no {
-                format!("{}?", q.text.trim_end_matches('?'))
-            } else {
-                q.text.clone()
-            };
+            return q.text.clone();
         }
         match &s.voice {
             Voice::Listening => return "Listening…".into(),
@@ -204,9 +194,6 @@ impl BarView {
         }
         if let Some(n) = fresh(s) {
             return n.text.clone();
-        }
-        if s.learning {
-            return "Learning from that…".into();
         }
         "Buddy".into()
     }
@@ -239,7 +226,6 @@ impl BarView {
         let question = s.question.as_ref().map(|q| q.id);
         if question != self.asked {
             self.asked = question;
-            self.answer.clear();
             self.refused = false;
             if question.is_some() && self.shape == Shape::Pill {
                 self.shape = Shape::Card;
@@ -275,7 +261,6 @@ impl BarView {
         self.shape = Shape::Settings;
         self.kept.blur();
         self.settings.open(&s.config);
-        (self.send)(Command::LoadMemories);
     }
 
     fn close_settings(&mut self) {
@@ -334,18 +319,9 @@ pub(crate) fn fresh(s: &State) -> Option<&crate::Notice> {
 
 /// What the task is doing now, in a few words.
 fn now_doing(t: &Task) -> String {
-    if let Some(n) = &t.note {
-        return n.clone();
-    }
-    if t.checking {
-        return "Checking the result…".into();
-    }
-    if let Some(st) = t.steps.last().filter(|s| s.ok.is_none()) {
-        return first_up(&st.what);
-    }
-    match t.plan.get(t.at) {
-        Some(p) => first_up(p),
-        None => "Working out how…".into(),
+    match t.steps.last() {
+        Some(s) => first_up(&s.what),
+        None => "Thinking…".into(),
     }
 }
 
@@ -363,8 +339,8 @@ fn mark(ui: &mut Ui<'_>, x: f32, y: f32, r: f32, mood: Mood) {
     let t = BIRTH.elapsed().as_secs_f32();
     let color = match mood {
         Mood::Resting => None,
-        Mood::Speaking => Some(ACCENT),
-        Mood::Listening | Mood::Good => Some(GREEN),
+        Mood::Speaking | Mood::Said => Some(ACCENT),
+        Mood::Listening => Some(GREEN),
         Mood::Thinking | Mood::Working => Some(VIOLET),
         Mood::Asking => Some(AMBER),
         Mood::Bad => Some(RED),
@@ -376,7 +352,7 @@ fn mark(ui: &mut Ui<'_>, x: f32, y: f32, r: f32, mood: Mood) {
         Mood::Thinking | Mood::Working => (0.72 + 0.34 * wave(0.9), Some(0.9)),
         Mood::Speaking => (0.8 + 0.35 * wave(2.6), Some(1.4)),
         Mood::Asking => (0.9 + 0.2 * wave(1.1), Some(0.55)),
-        Mood::Resting | Mood::Good | Mood::Bad => (1.0, None),
+        Mood::Resting | Mood::Said | Mood::Bad => (1.0, None),
     };
     let (left, top, side) = (x - r, y - r, r * 2.0);
     let (hx, hy, hr) = logo::heart(left, top, side);
@@ -618,7 +594,6 @@ impl BarView {
             (_, Voice::Listening) => "Listening…".into(),
             (_, Voice::Speaking) => "Speaking…".into(),
             _ if running(s) => "Working on it".into(),
-            (Mood::Thinking, _) if s.learning => "Learning from that…".into(),
             (Mood::Thinking, _) => "Thinking…".into(),
             _ => "Buddy".into(),
         };
@@ -650,18 +625,20 @@ impl BarView {
         }
 
         if let Some(t) = &s.task {
-            y = self.draw_task(ui, t, x, y, w, s.question.is_some());
+            y = draw_task(ui, t, x, y, w, s.question.is_some());
         }
 
-        // Type a task.
-        if s.question.is_none() {
+        // Type a task, an answer, or a word on what it is doing.
+        {
             let b = Area::new(x, y, w, 40.0);
             let focused = ui.k.focus == Some(ask_id());
             ui.fill(b, 12.0, WHITE.fade(0.06));
             let lit = ui.ease(id("ask lit"), if focused { 1.0 } else { 0.0 }, 0.15);
             ui.outline(b, 12.0, WHITE.fade(0.10).mix(ACCENT, lit));
-            let hint = if running(s) {
-                "Buddy is busy; stop it to ask for something else"
+            let hint = if s.question.is_some() {
+                "Or answer in your own words…"
+            } else if running(s) {
+                "Tell Buddy to do it differently…"
             } else {
                 "Ask Buddy to do something…"
             };
@@ -673,7 +650,7 @@ impl BarView {
                 false,
                 false,
             );
-            let ready = !self.ask.trim().is_empty() && !running(s);
+            let ready = !self.ask.trim().is_empty();
             let go = Area::new(b.right() - 34.0, b.y + 6.0, 28.0, 28.0);
             let on = ui.ease(id("send on"), if ready { 1.0 } else { 0.0 }, 0.15);
             ui.fill(go, 9.0, WHITE.fade(0.07).mix(ACCENT, on));
@@ -700,11 +677,7 @@ impl BarView {
         y: f32,
         w: f32,
     ) -> f32 {
-        let text = if q.yes_or_no {
-            format!("{}?", q.text.trim_end_matches('?'))
-        } else {
-            q.text.clone()
-        };
+        let text = clip(&q.text, 400);
         let th = ui.c.measure(&text, BODY.wrapped(), w - 28.0).1;
         let h = th + 24.0 + 44.0;
         let b = Area::new(x, y, w, h);
@@ -712,174 +685,37 @@ impl BarView {
         ui.outline(b, 12.0, AMBER.fade(0.35));
         ui.paragraph(&text, b.x + 14.0, b.y + 12.0, w - 28.0, BODY, TEXT);
         let by = b.y + 12.0 + th + 10.0;
-        if q.yes_or_no {
-            let yes = ui.button(
-                id("yes"),
-                Area::new(b.x + 14.0, by, 96.0, 32.0),
-                "Yes",
-                Kind::Main,
+        let yes = ui.button(
+            id("yes"),
+            Area::new(b.x + 14.0, by, 96.0, 32.0),
+            "Yes",
+            Kind::Main,
+        );
+        let no = ui.button(
+            id("no"),
+            Area::new(b.x + 118.0, by, 96.0, 32.0),
+            "No",
+            Kind::Quiet,
+        );
+        if yes && ui.i.genuine {
+            (self.send)(Command::Answer(q.id, true));
+        } else if yes {
+            // Another program pressed it: a yes is the person's own.
+            self.refused = true;
+        }
+        if no {
+            (self.send)(Command::Answer(q.id, false));
+        }
+        if self.refused {
+            ui.label(
+                "Only your own click counts as a yes.",
+                Area::new(b.x + 226.0, by, w - 240.0, 32.0),
+                0.0,
+                SMALL,
+                AMBER,
             );
-            let no = ui.button(
-                id("no"),
-                Area::new(b.x + 118.0, by, 96.0, 32.0),
-                "No",
-                Kind::Quiet,
-            );
-            let w = ui.button_width("Yes, don't ask again");
-            let always = !self.refused
-                && ui.button(
-                    id("always"),
-                    Area::new(b.right() - 14.0 - w, by, w, 32.0),
-                    "Yes, don't ask again",
-                    Kind::Quiet,
-                );
-            if (yes || always) && ui.i.genuine {
-                (self.send)(if always {
-                    Command::Always(q.id)
-                } else {
-                    Command::Answer(q.id, true)
-                });
-            } else if yes || always {
-                // Another program pressed it: a yes is the person's own.
-                self.refused = true;
-            }
-            if no {
-                (self.send)(Command::Answer(q.id, false));
-            }
-            if self.refused {
-                ui.label(
-                    "Only your own click counts as a yes.",
-                    Area::new(b.x + 226.0, by, w - 240.0, 32.0),
-                    0.0,
-                    SMALL,
-                    AMBER,
-                );
-            }
-        } else {
-            let f = Area::new(b.x + 14.0, by, w - 28.0 - 84.0, 32.0);
-            let e = ui.field(id("answer"), f, &mut self.answer, "Your answer", false);
-            let sent = ui.button(
-                id("say"),
-                Area::new(f.right() + 8.0, by, 76.0, 32.0),
-                "Send",
-                Kind::Main,
-            );
-            if (sent || e.entered) && !self.answer.trim().is_empty() {
-                (self.send)(Command::Say(q.id, self.answer.trim().to_owned()));
-                self.answer.clear();
-                ui.k.focus = None;
-            }
         }
         y + h + 12.0
-    }
-
-    fn draw_task(
-        &mut self,
-        ui: &mut Ui<'_>,
-        t: &Task,
-        x: f32,
-        mut y: f32,
-        w: f32,
-        asking: bool,
-    ) -> f32 {
-        y += ui.paragraph(&clip(&t.goal, 220), x, y, w, BODY.weight(600), TEXT) + 8.0;
-        let over = t.ended.is_some();
-
-        // The plan, ticked off as it goes.
-        for (n, p) in t.plan.iter().enumerate().take(8) {
-            let done = n < t.at || matches!(t.ended, Some((Ending::Done, ..)));
-            let here = n == t.at && !over;
-            let mark = Area::new(x, y, 18.0, 20.0);
-            if done {
-                ui.icon(CHECK, mark, 11.0, GREEN);
-            } else if here {
-                busy_dot(ui, x + 9.0, y + 10.0, 6.0);
-            } else {
-                ui.c.ring(x + 9.0, y + 10.0, 4.0, 1.3, FAINT.fade(ui.fade));
-            }
-            ui.label(
-                &first_up(p),
-                Area::new(x + 26.0, y, w - 26.0, 20.0),
-                0.0,
-                BODY,
-                if here {
-                    TEXT
-                } else if done {
-                    MUTED
-                } else {
-                    FAINT
-                },
-            );
-            y += 22.0;
-        }
-        if !t.plan.is_empty() {
-            y += 6.0;
-        }
-
-        match &t.ended {
-            None => {
-                // The last things it did, newest last.
-                let from = t.steps.len().saturating_sub(if asking { 1 } else { 3 });
-                for st in &t.steps[from..] {
-                    let (glyph, c) = match st.ok {
-                        Some(true) => (CHECK, GREEN),
-                        Some(false) => (CLOSE, AMBER),
-                        None => ("\u{E76C}", ACCENT),
-                    };
-                    ui.icon(glyph, Area::new(x, y, 18.0, 18.0), 9.0, c);
-                    ui.label(
-                        &st.what,
-                        Area::new(x + 26.0, y, w - 26.0, 18.0),
-                        0.0,
-                        SMALL,
-                        if st.ok.is_none() { TEXT } else { FAINT },
-                    );
-                    y += 19.0;
-                }
-                let secs = t.started.elapsed().as_secs();
-                let line = match (&t.note, t.checking, t.thinking) {
-                    (Some(n), ..) => n.clone(),
-                    (_, true, _) => "Checking the result…".into(),
-                    (_, _, true) => "Thinking…".into(),
-                    _ => String::new(),
-                };
-                ui.label(
-                    &line,
-                    Area::new(x + 26.0, y, w - 90.0, 18.0),
-                    0.0,
-                    SMALL,
-                    MUTED,
-                );
-                ui.label(
-                    &format!("{}:{:02}", secs / 60, secs % 60),
-                    Area::new(x, y, w, 18.0),
-                    1.0,
-                    SMALL,
-                    FAINT,
-                );
-                y += 26.0;
-            }
-            Some((ending, said, _)) => {
-                let (glyph, c) = match ending {
-                    Ending::Done => (CHECK, GREEN),
-                    Ending::NotDone => (WARN, AMBER),
-                    Ending::Stopped => (STOP, MUTED),
-                };
-                ui.icon(glyph, Area::new(x, y, 18.0, 18.0), 12.0, c);
-                y += ui.paragraph(&clip(said, 600), x + 26.0, y, w - 26.0, BODY, TEXT) + 8.0;
-                if t.undo {
-                    let bw = ui.button_width("Undo") + 18.0;
-                    let b = Area::new(x + 26.0, y, bw, 28.0);
-                    if ui.button(id("undo"), b, "     Undo", Kind::Quiet) {
-                        (self.send)(Command::Undo);
-                    }
-                    ui.icon(UNDO, Area::new(b.x + 8.0, b.y, 18.0, b.h), 12.0, MUTED);
-                    y += 36.0;
-                }
-                y += 4.0;
-            }
-        }
-        y
     }
 
     /// The line under the text box: how to talk, or what is in the way.
@@ -921,6 +757,50 @@ impl BarView {
         }
         y + 20.0
     }
+}
+
+/// What was asked, what Buddy is doing about it, and what it said at the end.
+fn draw_task(ui: &mut Ui<'_>, t: &Task, x: f32, mut y: f32, w: f32, asking: bool) -> f32 {
+    let goal = match t.goal.trim() {
+        "" => "…",
+        g => g,
+    };
+    y += ui.paragraph(&clip(goal, 220), x, y, w, BODY.weight(600), TEXT) + 8.0;
+    if let Some((ending, said, _)) = &t.ended {
+        let (glyph, c) = match ending {
+            Ending::Finished => ("\u{E76C}", ACCENT),
+            Ending::Stopped => (STOP, MUTED),
+        };
+        ui.icon(glyph, Area::new(x, y, 18.0, 18.0), 10.0, c);
+        return y + ui.paragraph(&clip(said, 600), x + 26.0, y, w - 26.0, BODY, TEXT) + 12.0;
+    }
+    // The last things it did, newest last.
+    let from = t.steps.len().saturating_sub(if asking { 1 } else { 4 });
+    for st in &t.steps[from..] {
+        let ink = if st.ok.is_none() { TEXT } else { FAINT };
+        match st.ok {
+            Some(true) => ui.icon(CHECK, Area::new(x, y, 18.0, 18.0), 9.0, GREEN),
+            Some(false) => ui.icon(CLOSE, Area::new(x, y, 18.0, 18.0), 9.0, AMBER),
+            None => busy_dot(ui, x + 9.0, y + 9.0, 5.0),
+        }
+        let r = Area::new(x + 26.0, y, w - 26.0, 18.0);
+        ui.label(&first_up(&st.what), r, 0.0, SMALL, ink);
+        y += 19.0;
+    }
+    let secs = t.started.elapsed().as_secs();
+    let r = Area::new(x, y, w, 18.0);
+    if !asking && t.steps.last().is_none_or(|s| s.ok.is_some()) {
+        let r = Area::new(x + 26.0, y, w - 90.0, 18.0);
+        ui.label("Thinking…", r, 0.0, SMALL, MUTED);
+    }
+    ui.label(
+        &format!("{}:{:02}", secs / 60, secs % 60),
+        r,
+        1.0,
+        SMALL,
+        FAINT,
+    );
+    y + 26.0
 }
 
 pub(crate) fn clip(s: &str, n: usize) -> String {

@@ -1,36 +1,28 @@
 //! `buddy run`: keeps Buddy's parts together while it runs. What the person
 //! does on the bar, changes to the settings file, and the voice all meet
-//! here; tasks go to the [`Desk`].
+//! here, around the [`Brain`].
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use buddy_core::{Config, StopReason, Supervisor};
 use buddy_ui::{Command, Place, Shared, State, Voice};
-use buddy_voice::agent::Note;
 use buddy_win::{HotkeyThread, secret};
 use tokio::sync::mpsc;
 
-use crate::desk::{Desk, Reply};
-use crate::{logging, talk, voice};
+use crate::brain::Brain;
+use crate::{keys, logging};
 
 /// Its name in Windows' list of programs that start by themselves.
 const STARTUP: &str = "Buddy";
-/// Tasks left over from before are learned from while Buddy idles.
-const LEARN_FIRST: Duration = Duration::from_secs(90);
-const LEARN_EVERY: Duration = Duration::from_secs(20 * 60);
-
-/// What the settings hold for the whole process: how the pointer moves and
-/// how long finished tasks are kept.
+/// What the settings hold for the whole process: how the pointer moves.
 pub fn in_force(c: &Config) {
     use buddy_core::config::Motion;
     buddy_win::pointer::set_travel(match c.mouse.motion {
         Motion::Natural => Some(c.mouse.speed),
         Motion::Instant => None,
     });
-    crate::memory_cmd::KEEP_DAYS.store(c.memory.keep_days, Ordering::SeqCst);
 }
 
 /// What the bar shows first.
@@ -45,7 +37,7 @@ pub fn first_state(config: &Config) -> State {
 }
 
 fn stored_keys() -> Vec<String> {
-    voice::Service::ALL
+    keys::Service::ALL
         .iter()
         .map(|s| s.id())
         .filter(|id| matches!(secret::load(id), Ok(Some(_))))
@@ -53,74 +45,76 @@ fn stored_keys() -> Vec<String> {
         .collect()
 }
 
-/// The conversation by voice.
+/// The brain, or why there is none.
 enum Slot {
-    Running(talk::Running),
-    /// Not there: off, no key, or it failed.
+    Running(Box<Brain>),
     Without(Voice),
     /// Ending the old one, starting the new.
     Changing,
 }
 
-/// Where the conversation is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Quiet,
-    Listening,
-    Answering,
-    Reconnecting,
+/// Stops what the brain is doing, from any thread.
+#[derive(Clone, Default)]
+pub struct Stopper(Arc<Mutex<Option<mpsc::UnboundedSender<buddy_mind::In>>>>);
+
+impl Stopper {
+    pub fn stop(&self) {
+        if let Some(to) = &*self.0.lock().unwrap_or_else(|p| p.into_inner()) {
+            let _ = to.send(buddy_mind::In::Stop);
+        }
+    }
+
+    fn set(&self, b: Option<&Brain>) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = b.map(Brain::line);
+    }
 }
 
 pub struct Hub {
-    desk: Arc<Desk>,
+    shared: Shared,
+    data: PathBuf,
     supervisor: Arc<Supervisor>,
+    stopper: Stopper,
     config: Config,
     config_path: PathBuf,
     hotkey: HotkeyThread,
     logging: logging::Logging,
-    voice: Slot,
-    phase: Phase,
-    /// The voice's settings or key changed: it starts again once it is quiet.
+    brain: Slot,
+    /// Its settings or key changed: it starts again once it is quiet.
     stale: bool,
-    notes: mpsc::UnboundedSender<Note>,
     started: mpsc::UnboundedSender<Slot>,
 }
 
 impl Hub {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        desk: Arc<Desk>,
+        shared: Shared,
+        data: PathBuf,
         supervisor: Arc<Supervisor>,
+        stopper: Stopper,
         config: Config,
         config_path: &Path,
         hotkey: HotkeyThread,
         logging: logging::Logging,
     ) -> (Self, Inbox) {
-        let (notes, notes_rx) = mpsc::unbounded_channel();
-        let (started, started_rx) = mpsc::unbounded_channel();
+        let (started, inbox) = mpsc::unbounded_channel();
         let hub = Self {
-            desk,
+            shared,
+            data,
             supervisor,
+            stopper,
             config,
             config_path: config_path.to_owned(),
             hotkey,
             logging,
-            voice: Slot::Without(Voice::Off),
-            phase: Phase::Quiet,
+            brain: Slot::Without(Voice::Off),
             stale: true,
-            notes,
             started,
         };
-        (
-            hub,
-            Inbox {
-                notes: notes_rx,
-                started: started_rx,
-            },
-        )
+        (hub, Inbox(inbox))
     }
 
     fn shared(&self) -> &Shared {
-        &self.desk.shared
+        &self.shared
     }
 
     /// Runs until the person quits on the bar.
@@ -132,11 +126,9 @@ impl Hub {
     ) {
         let mut tick = tokio::time::interval(Duration::from_millis(150));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut learn =
-            tokio::time::interval_at(tokio::time::Instant::now() + LEARN_FIRST, LEARN_EVERY);
         loop {
             if self.stale && self.quiet() {
-                self.restart_voice();
+                self.restart();
             }
             self.show_voice();
             tokio::select! {
@@ -147,89 +139,87 @@ impl Hub {
                     self.obey(c);
                 }
                 Some(c) = settings.recv() => self.apply(c),
-                Some(n) = inbox.notes.recv() => self.heard(&n),
-                Some(v) = inbox.started.recv() => {
-                    self.voice = v;
-                    self.phase = Phase::Quiet;
+                Some(b) = inbox.0.recv() => {
+                    self.stopper.set(match &b {
+                        Slot::Running(b) => Some(b),
+                        _ => None,
+                    });
+                    self.brain = b;
                 }
-                _ = learn.tick() => self.desk.catch_up(false),
                 _ = tick.tick() => {}
             }
         }
     }
 
-    /// Ends the voice.
     pub async fn quit(&mut self) {
-        if let Slot::Running(v) = std::mem::replace(&mut self.voice, Slot::Without(Voice::Off)) {
-            v.quit().await;
+        if let Slot::Running(b) = std::mem::replace(&mut self.brain, Slot::Changing) {
+            b.quit().await;
         }
     }
 
-    // ---- the voice
+    // ---- the brain
 
-    /// Whether the voice can be changed without cutting anybody off.
+    /// Whether it can be changed without cutting anything off.
     fn quiet(&self) -> bool {
-        match &self.voice {
+        match &self.brain {
             Slot::Changing => false,
             Slot::Without(_) => true,
-            Slot::Running(v) => {
-                !matches!(self.phase, Phase::Listening | Phase::Answering)
-                    && v.pending().is_zero()
-                    && self.desk.busy().is_none()
-            }
+            Slot::Running(b) => b.quiet(),
         }
     }
 
-    fn restart_voice(&mut self) {
+    fn restart(&mut self) {
         self.stale = false;
-        let old = std::mem::replace(&mut self.voice, Slot::Changing);
-        let (voice, desk, supervisor) = (
-            self.config.voice.clone(),
-            self.desk.clone(),
-            self.supervisor.clone(),
-        );
-        let (notes, started) = (self.notes.clone(), self.started.clone());
+        self.stopper.set(None);
+        let old = std::mem::replace(&mut self.brain, Slot::Changing);
+        let (config, shared) = (self.config.clone(), self.shared.clone());
+        let transcripts = config
+            .voice
+            .transcripts
+            .then(|| self.data.join("transcripts"));
+        let started = self.started.clone();
         tokio::spawn(async move {
-            if let Slot::Running(v) = old {
-                v.quit().await;
+            if let Slot::Running(b) = old {
+                b.quit().await;
             }
-            let _ = started.send(match start_voice(&voice, &desk, &supervisor, notes) {
-                Ok(v) => Slot::Running(v),
-                Err(why) => Slot::Without(why),
-            });
+            let new = match secret::load("gemini") {
+                Ok(Some(key)) => Brain::start(&config, key.expose(), shared, transcripts)
+                    .map(|b| Slot::Running(Box::new(b)))
+                    .unwrap_or_else(|e| Slot::Without(Voice::Failed(e))),
+                Ok(None) => Slot::Without(Voice::NoKey),
+                Err(e) => Slot::Without(Voice::Failed(e.to_string())),
+            };
+            if let Slot::Without(why) = &new {
+                tracing::warn!("Buddy can't be asked for anything: {why:?}");
+            }
+            let _ = started.send(new);
         });
     }
 
-    fn heard(&mut self, n: &Note) {
-        self.phase = match n {
-            Note::Listening(_) => Phase::Listening,
-            Note::Heard => Phase::Answering,
-            Note::Turn(_) | Note::Stopped { .. } => Phase::Quiet,
-            Note::Reconnecting { .. } => Phase::Reconnecting,
-            Note::Connected { .. } if self.phase == Phase::Reconnecting => Phase::Quiet,
-            Note::Lost(why) => {
-                self.shared()
-                    .notice(false, format!("Can't reach Gemini: {why}"));
-                Phase::Quiet
-            }
-            _ => return,
-        };
-    }
-
     fn show_voice(&self) {
-        let now = match &self.voice {
+        let now = match &self.brain {
             Slot::Without(v) => v.clone(),
             Slot::Changing => Voice::Reconnecting,
-            Slot::Running(v) => match self.phase {
-                Phase::Listening => Voice::Listening,
-                Phase::Reconnecting => Voice::Reconnecting,
-                _ if !v.pending().is_zero() => Voice::Speaking,
-                Phase::Answering => Voice::Thinking,
-                Phase::Quiet => Voice::Ready,
-            },
+            Slot::Running(b) => b.voice(),
         };
         if self.shared().now().voice != now {
             self.shared().update(|s| s.voice = now);
+        }
+    }
+
+    /// Gives the brain what the person typed or clicked.
+    fn ask(&self, text: String) {
+        match &self.brain {
+            Slot::Running(b) => b.ask(text),
+            Slot::Without(Voice::NoKey) => self
+                .shared()
+                .notice(false, "Buddy needs a free Gemini key first (see API keys)."),
+            Slot::Without(Voice::Failed(why)) => {
+                self.shared().notice(false, format!("Not now: {why}"))
+            }
+            _ => self
+                .shared()
+                .notice(false, "Buddy is just starting. Ask again in a moment."),
         }
     }
 
@@ -259,17 +249,12 @@ impl Hub {
         if next.log.level != old.log.level {
             self.logging.set_level(next.log.level);
         }
-        if next.voice != old.voice {
+        if next.voice != old.voice || next.privacy != old.privacy {
             self.stale = true;
         }
         in_force(&next);
         self.config = next.clone();
-        self.shared().update(|s| {
-            if s.config.brain != next.brain {
-                s.trial = None;
-            }
-            s.config = next;
-        });
+        self.shared().update(|s| s.config = next);
         tracing::info!("settings changed");
     }
 
@@ -295,11 +280,7 @@ impl Hub {
         let keys = stored_keys();
         self.shared().update(|s| {
             s.keys = keys;
-            s.trial = None;
-            s.models.remove(service);
-            if service == "gemini" {
-                s.models.remove("live");
-            }
+            s.models.clear();
         });
     }
 
@@ -307,22 +288,16 @@ impl Hub {
 
     fn obey(&mut self, c: Command) {
         match c {
-            Command::Ask(goal) => {
-                let stop = Arc::default();
-                if let Err(e) = self.desk.start(goal, stop, None) {
-                    self.shared().notice(false, format!("Not now: {e}."));
-                }
-            }
+            Command::Ask(text) => self.ask(text),
             Command::Stop => {
                 self.supervisor.stop(StopReason::Bar);
             }
-            Command::Undo => self.desk.undo(),
             Command::Answer(id, yes) => {
-                self.desk
-                    .answer(id, if yes { Reply::Yes } else { Reply::No });
+                // Not a question that has gone meanwhile.
+                if self.shared().now().question.as_ref().map(|q| q.id) == Some(id) {
+                    self.ask(if yes { "Yes." } else { "No." }.into());
+                }
             }
-            Command::Always(id) => self.desk.answer(id, Reply::Always),
-            Command::Say(id, words) => self.desk.answer(id, Reply::Said(words)),
             Command::Save(c) => self.save(*c),
             Command::SetKey(service, key) => match secret::store(&service, &key) {
                 Ok(()) => {
@@ -338,43 +313,17 @@ impl Hub {
                 }
                 Err(e) => self.shared().notice(false, format!("Key not removed: {e}")),
             },
-            Command::ListModels(list) => {
+            Command::ListModels => {
                 let shared = self.shared().clone();
-                let url = self.config.brain.custom_url.clone();
                 tokio::spawn(async move {
-                    match crate::desk::models(&list, &url).await {
-                        Ok(m) => shared.update(|s| {
-                            s.models.insert(list, m);
-                        }),
+                    match keys::live_models().await {
+                        Ok(m) => shared.update(|s| s.models = m),
                         // The name can still be typed by hand.
                         Err(e) => shared.notice(false, format!("Can't list the models: {e}")),
                     }
                 });
             }
-            Command::TryBrain => self.desk.try_brain(),
             Command::TryMouse => self.show_mouse(),
-            Command::LoadMemories => self.desk.with_memory(|_| Ok(None)),
-            Command::Remember(text) => self.desk.with_memory(move |m| {
-                m.add_fact(buddy_memory::NewFact {
-                    about: buddy_memory::Subject::Person,
-                    text,
-                    source: buddy_memory::Source::Person,
-                    // Only goes to the AI with a task it matters to.
-                    private: true,
-                    doesnt_work: false,
-                })
-                .map(|_| Some("Remembered.".into()))
-                .map_err(|e| e.to_string())
-            }),
-            Command::Forget(id) => self
-                .desk
-                .with_memory(move |m| m.forget(&id).map(|()| None).map_err(|e| e.to_string())),
-            Command::ForgetEverything => self.desk.with_memory(|m| {
-                m.forget_everything()
-                    .map(|()| Some("Everything forgotten.".into()))
-                    .map_err(|e| e.to_string())
-            }),
-            Command::Learn => self.desk.catch_up(true),
             Command::Open(p) => self.open(&p),
             Command::StartWithWindows(on) => self.start_with_windows(on),
             Command::Quit => {}
@@ -392,10 +341,7 @@ impl Hub {
                 }
                 self.config_path.display().to_string()
             }
-            Place::DataFolder => match self.desk.usage.parent() {
-                Some(p) => p.display().to_string(),
-                None => return,
-            },
+            Place::DataFolder => self.data.display().to_string(),
         };
         let shared = self.shared().clone();
         // Windows may take a moment to open it.
@@ -434,7 +380,8 @@ impl Hub {
 
     /// Moves the pointer around a little and back, as it will in tasks.
     fn show_mouse(&self) {
-        if self.desk.busy().is_some() || self.shared().now().trying_mouse {
+        let now = self.shared().now();
+        if now.task.as_ref().is_some_and(|t| t.ended.is_none()) || now.trying_mouse {
             return;
         }
         let shared = self.shared().clone();
@@ -460,43 +407,5 @@ impl Hub {
     }
 }
 
-/// What reaches the hub from Buddy's own parts.
-pub struct Inbox {
-    notes: mpsc::UnboundedReceiver<Note>,
-    started: mpsc::UnboundedReceiver<Slot>,
-}
-
-/// Buddy's voice, or why it runs without one.
-fn start_voice(
-    settings: &buddy_core::config::Voice,
-    desk: &Arc<Desk>,
-    supervisor: &Arc<Supervisor>,
-    notes: mpsc::UnboundedSender<Note>,
-) -> Result<talk::Running, Voice> {
-    if !settings.enabled {
-        tracing::info!("voice is off ([voice] enabled = false); typing and the stop key work");
-        return Err(Voice::Off);
-    }
-    let key = match secret::load("gemini") {
-        Ok(Some(k)) => k,
-        Ok(None) => {
-            tracing::warn!("no voice: no Gemini key is stored; add one in Buddy's settings");
-            return Err(Voice::NoKey);
-        }
-        Err(e) => return Err(Voice::Failed(e.to_string())),
-    };
-    talk::start(
-        settings,
-        key.expose(),
-        &desk.usage,
-        crate::transcripts(settings),
-        Some(supervisor.clone()),
-        talk::Ears::Real,
-        Some(notes),
-        Some(desk.clone()),
-    )
-    .map_err(|e| {
-        tracing::error!("no voice: {e}");
-        Voice::Failed(e)
-    })
-}
+/// The brain, once it has started.
+pub struct Inbox(mpsc::UnboundedReceiver<Slot>);

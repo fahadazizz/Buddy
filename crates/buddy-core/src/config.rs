@@ -27,12 +27,12 @@ level = "info"
 private = []
 
 [voice]
-# Talk to Buddy. Off: `buddy run` works without voice (the stop key still
-# works). Voice also needs a Gemini key: `buddy key set gemini`.
+# Talk to Buddy. Off: you can still type to it. Buddy needs a Gemini key
+# either way: `buddy key set gemini`.
 enabled = true
-# The Gemini Live model. gemini-4-live has no daily request limit on the free
-# tier; gemini-live-1 allows 20 connections a day there. `buddy voice probe`
-# checks that the model answers.
+# The Gemini Live model: the one AI that hears you, sees the screen and works
+# the PC. gemini-4-live has no daily request limit on the free tier;
+# gemini-live-1 allows 20 connections a day there.
 model = "gemini-4-live"
 # The language Buddy speaks and hears, as a locale such as "en-US", "en-GB"
 # or "ur-PK". Pinned for every session: without it a fresh session picked
@@ -57,33 +57,12 @@ talk_hold_ms = 300
 # suppression). Measured on a Conexant headset mic: "default" and
 # "communications" gated quiet sound and cut the start of words (9-13% of
 # speech lost, "Rust" heard as "Russia"); "speech" and "unprocessed" lost
-# nothing. `buddy voice mic-compare --gemini` measures them on your mic.
+# nothing.
 mic_processing = "speech"
-# Say a stop phrase alone to stop Buddy (its voice and anything it is doing),
-# heard offline by Windows' own speech engine: for when your hands are away
-# from the keyboard and mouse (with them on it, any key or mouse movement
-# already stops Buddy's hands at once, and the talk key silences its voice).
-# Ignored while you hold the talk key, and when it is only Buddy's own voice
-# coming back from the speakers. Measured: a stop lands about 0.6 s after
-# you finish the word; on, Buddy uses about 100 MB instead of about 20 MB.
-stop_word = false
-stop_phrases = ["stop", "buddy stop", "cancel"]
-# Keep a transcript: what you and Buddy said in every turn, the tools Buddy
-# used and every stop, as JSON lines, one file a day, in
+# Keep a transcript: what you and Buddy said, what it did and every stop, as
+# JSON lines, one file a day, in
 # %LOCALAPPDATA%\Buddy\transcripts. It stays on this PC.
 transcripts = true
-
-[brain]
-# Which AI decides what to do in a task. "live:gemini-4-live" uses the same
-# free Gemini Live as the voice. Others: a Gemini model ID, or
-# "openrouter:<model>", "openai:<model>", "groq:<model>", "nvidia:<model>" or
-# "custom:<model>" (needs `custom_url`). Each uses its own stored key.
-decides = "live:gemini-4-live"
-# A second AI that judges the results and weighs the risks. Empty: the same.
-checks = ""
-# Where a "custom" AI answers: any service that speaks the OpenAI chat API,
-# such as Ollama on this PC ("http://localhost:11434/v1").
-custom_url = ""
 
 [mouse]
 # "natural": the pointer travels to where Buddy works, as a hand moves it, and
@@ -100,14 +79,6 @@ position = 50
 # Off: screenshots and recordings don't show the bar (and Buddy's own eyes
 # see what is under it).
 in_recordings = false
-
-[memory]
-# Remember tasks, and use what was learned in the next ones. On this PC only.
-remember = true
-# After a task, turn what worked into skills (one more call to the AI).
-learn = true
-# How long a finished task's record is kept, in days (1 to 365).
-keep_days = 30
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -117,9 +88,11 @@ pub struct Config {
     pub log: Log,
     pub privacy: Privacy,
     pub voice: Voice,
+    /// From Buddy 1.0, so its settings files still load; nothing uses it.
     pub brain: Brain,
     pub mouse: Mouse,
     pub bar: Bar,
+    /// Not used yet: the brain has no memory so far.
     pub memory: Memory,
 }
 
@@ -333,7 +306,7 @@ pub struct Voice {
     #[serde(deserialize_with = "talk_hold")]
     pub talk_hold_ms: u32,
     pub mic_processing: MicProcessing,
-    /// Listen offline for a spoken stop phrase (Windows' own speech engine).
+    /// From Buddy 1.0, as are the phrases; nothing uses it.
     pub stop_word: bool,
     /// Write both sides of every turn, tool calls and stops to local JSON
     /// lines.
