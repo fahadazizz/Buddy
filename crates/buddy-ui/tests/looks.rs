@@ -6,7 +6,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use buddy_ui::{BarView, Command, Ending, Question, Shared, State, Step, Task, Voice};
+use buddy_ui::{
+    BarView, Command, Ending, Memo, MemoKind, Question, Shared, State, Step, Task, Voice,
+};
 use buddy_win::canvas::Canvas;
 use buddy_win::panel::{Input, Output, Pick, Typed, View};
 
@@ -122,7 +124,7 @@ fn state() -> State {
     State {
         voice: Voice::Ready,
         keys: vec!["gemini".into(), "openrouter".into()],
-        version: "1.0.0".into(),
+        version: "1.1.0".into(),
         ..State::default()
     }
 }
@@ -238,7 +240,32 @@ fn pictures() {
         f(&mut s);
         s
     };
-    let full = with(&|s| s.config.privacy.private = vec!["MyBank.exe".into()]);
+    let full = with(&|s| {
+        s.config.privacy.private = vec!["MyBank.exe".into()];
+        let memo = |kind, about: &str, text: &str| Memo {
+            kind,
+            about: about.into(),
+            text: text.into(),
+        };
+        s.memos = vec![
+            memo(MemoKind::You, "me", "Call me Sam."),
+            memo(
+                MemoKind::You,
+                "me",
+                "Totals go at the top of a table, in bold, and amounts are written without decimals.",
+            ),
+            memo(
+                MemoKind::Learned,
+                "making charts",
+                "Select the table with its headings first; without them the bars have no names.",
+            ),
+            memo(
+                MemoKind::Done,
+                "past work",
+                "2026-12-27 21:10: they asked: Make a chart of my spending. Result: It's in your Documents.",
+            ),
+        ];
+    });
     std::thread::scope(|t| {
         let jobs: Vec<Job> = vec![
             ("1-resting", state(), None, None, None),
@@ -301,6 +328,13 @@ fn pictures() {
                 full.clone(),
                 Some(Pick::Settings),
                 None,
+                Some(4),
+            ),
+            (
+                "f-memory",
+                full.clone(),
+                Some(Pick::Settings),
+                None,
                 Some(3),
             ),
             (
@@ -308,7 +342,7 @@ fn pictures() {
                 full.clone(),
                 Some(Pick::Settings),
                 None,
-                Some(4),
+                Some(5),
             ),
         ];
         for (name, state, pick, mouse, page) in jobs {

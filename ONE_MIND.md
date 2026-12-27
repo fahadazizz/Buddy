@@ -214,7 +214,8 @@ told before the close was known after it); a lost or silent connection is
 replaced, and said when it can't be. Transcripts hold what was heard, said and
 done.
 
-Gone with V1, for now: memory and learning, Undo, "don't ask again", other AI
+Back since: memory and learning, commands, reading the screen as text (`learn.rs`,
+`command.rs`, `read.rs`). Gone with V1, for now: the Undo button, "don't ask again", other AI
 services, the spoken stop word, and working in administrator windows.
 
 Not checked yet: a whole task from the bar on a real screen, the Yes and No
@@ -239,8 +240,20 @@ Open: it picks the first thing with the right name (one
 entry of a category instead of the category), overlooks the first half of "stop this and go to…",
 and says it has read a guide after one page.
 
+### Memory, and one job in a photo editor
+
+Checked without mouse or voice: what it was told, and a correction, were known
+and followed in a new run.
+
+One job in Photopea (a new picture of a given size with large red words on it),
+tried with 1.0.0 and with builds since: never fully done. On a job of more than
+about ten steps the pictures pushed the request itself out of the conversation:
+it made up a size, or left a part out. The request now goes along with every
+picture; the size was right after that. Learning how a tool works from its own
+work was tried and set aside: it noted a way that had not worked.
+
 ## Next, in this order
 
 1. The person uses it for a while.
-2. Answers that aren't on the screen: before memory, or it remembers them.
-3. Memory, then learning from corrections.
+2. Answers that aren't on the screen.
+3. Long jobs in one app.

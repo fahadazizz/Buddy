@@ -24,6 +24,16 @@ pub struct Scene {
     pub facts: String,
 }
 
+impl Scene {
+    /// What something gave that shows nothing new on the screen.
+    pub fn told(facts: String) -> Self {
+        Self {
+            jpeg: Vec::new(),
+            facts,
+        }
+    }
+}
+
 pub struct Hands {
     eyes: Eyes,
     /// The last picture, which the AI's places refer to.
@@ -65,7 +75,9 @@ pub fn tools() -> Vec<Value> {
             "Clicks a place on the screen.",
             &["target", "x", "y", "effect"],
             json!({"effect": effect, "thing": thing, "target": text("what is there, in a few words"), "x": x, "y": y,
-                "button": {"type": "STRING", "enum": ["left", "right", "middle"]},
+                "button": {"type": "STRING", "enum": ["left", "right", "middle", "none"],
+                    "description": "none: only points there, for what shows under the pointer"},
+                "holding": text("keys held meanwhile, such as Ctrl or Ctrl+Shift, to select several"),
                 "times": place("2 for a double click")}),
         ),
         tool(
@@ -258,6 +270,13 @@ impl Hands {
     pub async fn scene(&self, note: &str) -> Result<Scene, String> {
         let (frame, _, front) = self.eyes.picture().await.map_err(|e| e.to_string())?;
         self.show(frame, front, note)
+    }
+
+    /// The window in front as text: its controls and what is written in it,
+    /// with places as on the picture.
+    pub async fn text(&self) -> Result<String, String> {
+        let seen = self.eyes.look(buddy_see::Options::default()).await;
+        Ok(seen.map_err(|e| e.to_string())?.describe_on_screen())
     }
 
     fn show(&self, frame: Frame, front: Option<WindowInfo>, note: &str) -> Result<Scene, String> {
@@ -503,16 +522,29 @@ impl Hands {
                     "middle" => Button::Middle,
                     _ => Button::Left,
                 };
+                let held: Vec<u16> = say("holding")
+                    .to_lowercase()
+                    .split(['+', ' '])
+                    .filter_map(|k| match k {
+                        "ctrl" | "control" => Some(0x11),
+                        "shift" => Some(0x10),
+                        "alt" => Some(0x12),
+                        _ => None,
+                    })
+                    .collect();
                 let times = args["times"].as_u64().unwrap_or(1).clamp(1, 3) as u32;
-                point(
-                    w,
-                    over,
-                    pointer::click_steps(p, button, times, &[]),
-                    p,
-                    halt,
-                )
-                .await?;
-                "Clicked.".to_owned()
+                let only_points = say("button") == "none";
+                let steps = if only_points {
+                    vec![Step::Move(p)]
+                } else {
+                    pointer::click_steps(p, button, times, &held)
+                };
+                point(w, over, steps, p, halt).await?;
+                if only_points {
+                    "Pointed there.".into()
+                } else {
+                    "Clicked.".into()
+                }
             }
             "drag" => {
                 let ((a, w), (b, over)) =

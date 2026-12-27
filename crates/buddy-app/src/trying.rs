@@ -27,7 +27,7 @@ pub fn run(config: &Config, key: &str, keep: PathBuf, requests: &[String]) -> Re
         })
         .map_err(|e| e.to_string())?;
         buddy_win::presence::start().map_err(|e| e.to_string())?;
-        let mut mind = crate::brain::mind(config, key);
+        let mut mind = crate::brain::mind(config, key, &keep.join("memory"));
         mind.keep = Some(keep);
         let (tell, out) = mpsc::unbounded_channel();
         let running = tokio::spawn(Arc::new(mind).run(input, tell));

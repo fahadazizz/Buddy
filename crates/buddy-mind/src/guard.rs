@@ -81,7 +81,7 @@ fn serious(name: &str, args: &Value) -> Option<String> {
     }
     match name {
         // Opening a menu on something, or a field to write in, does nothing yet.
-        "click" if text("button") != "right" => {
+        "click" if !["right", "none"].contains(&text("button").as_str()) => {
             let target = format!(" {} ", words(&text("target")).join(" "));
             WORDS
                 .iter()

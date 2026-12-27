@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use buddy_core::{Config, StopReason, Supervisor};
-use buddy_ui::{Command, Place, Shared, State, Voice};
+use buddy_mind::{Note, Notes};
+use buddy_ui::{Command, Memo, MemoKind, Place, Shared, State, Voice};
 use buddy_win::{HotkeyThread, secret};
 use tokio::sync::mpsc;
 
@@ -16,6 +17,9 @@ use crate::{keys, logging};
 
 /// Its name in Windows' list of programs that start by themselves.
 const STARTUP: &str = "Buddy";
+/// The folder of Buddy's notes, in its own.
+const MEMORY: &str = "memory";
+
 /// What the settings hold for the whole process: how the pointer moves.
 pub fn in_force(c: &Config) {
     use buddy_core::config::Motion;
@@ -72,6 +76,9 @@ impl Stopper {
 pub struct Hub {
     shared: Shared,
     data: PathBuf,
+    /// What Buddy remembers, and the notes as the bar shows them.
+    memory: Notes,
+    notes: Vec<Note>,
     supervisor: Arc<Supervisor>,
     stopper: Stopper,
     config: Config,
@@ -99,6 +106,8 @@ impl Hub {
         let (started, inbox) = mpsc::unbounded_channel();
         let hub = Self {
             shared,
+            memory: Notes::new(data.join(MEMORY)),
+            notes: Vec::new(),
             data,
             supervisor,
             stopper,
@@ -177,13 +186,14 @@ impl Hub {
             .voice
             .transcripts
             .then(|| self.data.join("transcripts"));
+        let memory = self.data.join(MEMORY);
         let started = self.started.clone();
         tokio::spawn(async move {
             if let Slot::Running(b) = old {
                 b.quit().await;
             }
             let new = match secret::load("gemini") {
-                Ok(Some(key)) => Brain::start(&config, key.expose(), shared, transcripts)
+                Ok(Some(key)) => Brain::start(&config, key.expose(), shared, &memory, transcripts)
                     .map(|b| Slot::Running(Box::new(b)))
                     .unwrap_or_else(|e| Slot::Without(Voice::Failed(e))),
                 Ok(None) => Slot::Without(Voice::NoKey),
@@ -249,7 +259,7 @@ impl Hub {
         if next.log.level != old.log.level {
             self.logging.set_level(next.log.level);
         }
-        if next.voice != old.voice || next.privacy != old.privacy {
+        if next.voice != old.voice || next.privacy != old.privacy || next.memory != old.memory {
             self.stale = true;
         }
         in_force(&next);
@@ -323,11 +333,52 @@ impl Hub {
                     }
                 });
             }
+            Command::ReadMemory => self.read_memory(),
+            Command::Remember(text) => {
+                self.memory.add(&text);
+                self.read_memory();
+            }
+            Command::Forget(m) => {
+                let at = self.shared().now().memos.iter().position(|o| *o == m);
+                if let Some(n) = at.and_then(|i| self.notes.get(i)) {
+                    self.memory.remove(n);
+                }
+                self.read_memory();
+            }
+            Command::ForgetEverything => {
+                if let Slot::Running(b) = &self.brain {
+                    b.forget();
+                }
+                match self.memory.clear() {
+                    Ok(()) => self.shared().notice(true, "All forgotten."),
+                    Err(e) => self
+                        .shared()
+                        .notice(false, format!("Not all forgotten: {e}")),
+                }
+                self.read_memory();
+            }
             Command::TryMouse => self.show_mouse(),
             Command::Open(p) => self.open(&p),
             Command::StartWithWindows(on) => self.start_with_windows(on),
             Command::Quit => {}
         }
+    }
+
+    fn read_memory(&mut self) {
+        self.notes = self.memory.all();
+        let memos = self.notes.iter().map(|n| Memo {
+            kind: if n.on_the_person() {
+                MemoKind::You
+            } else if n.is_past_work() {
+                MemoKind::Done
+            } else {
+                MemoKind::Learned
+            },
+            text: n.text().to_owned(),
+            about: n.page.replace('-', " "),
+        });
+        let memos = memos.collect();
+        self.shared().update(|s| s.memos = memos);
     }
 
     fn open(&self, p: &Place) {

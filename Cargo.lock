@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-app"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "buddy-core",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-memory"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -142,13 +142,14 @@ dependencies = [
 
 [[package]]
 name = "buddy-mind"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "buddy-core",
  "buddy-see",
  "buddy-win",
  "futures-util",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
@@ -157,14 +158,14 @@ dependencies = [
 
 [[package]]
 name = "buddy-pixels"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "image",
 ]
 
 [[package]]
 name = "buddy-see"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "buddy-core",
  "buddy-win",
@@ -179,14 +180,14 @@ dependencies = [
 
 [[package]]
 name = "buddy-setup"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "buddy-win",
 ]
 
 [[package]]
 name = "buddy-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "buddy-core",
  "buddy-win",
@@ -196,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-win"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "buddy-core",
  "buddy-pixels",
